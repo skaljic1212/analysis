@@ -1,0 +1,15 @@
+# BoT-SORT with appearance re-identification (Ultralytics tracker config).
+# Appearance features let a player keep his ID through crossings and short
+# exits from view, which motion-only ByteTrack cannot do.
+tracker_type: botsort
+track_high_thresh: 0.25
+track_low_thresh: 0.1
+new_track_thresh: 0.25
+track_buffer: 60          # frames a lost track is kept (~2.4 s @ 25 fps)
+match_thresh: 0.8
+fuse_score: True
+gmc_method: sparseOptFlow # global motion compensation: camera pans/zooms
+proximity_thresh: 0.5
+appearance_thresh: 0.8
+with_reid: True
+model: auto               # reuse the detector's own features (no extra model)

@@ -31,13 +31,14 @@ def infer_roles(player_tracks, stats, attack_dir=None, gk_pids=()):
         else:
             by_team.setdefault(s['team'], []).append(pid)
 
-    # depth = how deep toward own goal a player's average x is
+    # depth = how deep toward own goal a player's average PITCH x is
+    # (screen x is meaningless once the camera pans)
     for team, pids in by_team.items():
         depths = {}
         for pid in pids:
-            xs = [(f[pid]['bbox'][0] + f[pid]['bbox'][2]) / 2
-                  for f in player_tracks if pid in f]
-            mean_x = float(np.mean(xs)) if xs else 0.0
+            mean_x = stats[pid].get('avg_x', np.nan)
+            if not np.isfinite(mean_x):
+                mean_x = 0.0
             d = -mean_x * attack_dir[team] if attack_dir and team in attack_dir \
                 else mean_x
             depths[pid] = d
@@ -66,7 +67,7 @@ def collect_stats(player_tracks, events, fps=25, attack_dir=None, gk_pids=()):
 
     stats = {}
     for pid, nframes in frames_by_pid.items():
-        if nframes < config.MIN_TRACK_FRAMES:
+        if nframes < config.MIN_TRACK_S * fps:
             continue
         stats[pid] = {
             'team': team_by_pid[pid],
@@ -82,6 +83,7 @@ def collect_stats(player_tracks, events, fps=25, attack_dir=None, gk_pids=()):
             if pid not in stats:
                 continue
             stats[pid]['points'] += grade
+            stats[pid]['actions'] = stats[pid].get('actions', 0) + 1
             if category in stats[pid]['categories']:
                 stats[pid]['categories'][category] += 1
 
@@ -151,9 +153,27 @@ def add_ratings(stats):
             if pid in done:
                 continue
             score = sum(w[k] * norm[k][i] for k in w) / total_w
-            stats[pid]['rating'] = round(10.0 * score, 2)
+            raw = 10.0 * score
+            # Shrink toward neutral 5.0 by sample size (graded actions +
+            # sprints): few actions -> little evidence -> modest deviation.
+            n = stats[pid].get('actions', 0) + stats[pid].get('sprints', 0)
+            k = config.RATING_PRIOR_ACTIONS
+            stats[pid]['rating_raw'] = round(raw, 2)
+            stats[pid]['rating'] = round(5.0 + (raw - 5.0) * n / (n + k), 2)
+            stats[pid]['confidence'] = _confidence(n, stats[pid]['minutes'])
             done.add(pid)
     return stats
+
+
+def _confidence(n_actions, minutes):
+    if (n_actions >= config.CONFIDENCE_HIGH[0]
+            and minutes >= config.CONFIDENCE_HIGH[1]):
+        return 'high'
+    if (n_actions >= config.CONFIDENCE_MEDIUM[0]
+            and minutes >= config.CONFIDENCE_MEDIUM[1]):
+        return 'medium'
+    return 'low'
+
 
 
 def highlights(s):

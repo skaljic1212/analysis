@@ -13,6 +13,12 @@ ByteTrack IDs break in two ways that matter for scoring players by number:
 
 Both run after team assignment (they need teams) and before positions/speed
 are computed (those must see the corrected tracks).
+
+Distances are measured in BODY HEIGHTS (the pair's mean box height), not
+pixels, so the same thresholds hold whether the camera is zoomed in on a
+duel or showing half the pitch. When camera motion is supplied, positions
+from different frames are compared in the reference frame, so a pan during
+a gap doesn't make the same player look far away.
 """
 
 import numpy as np
@@ -20,6 +26,18 @@ import numpy as np
 
 def _bbox_center(bbox):
     return ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2)
+
+
+def _height(bbox):
+    return max(1.0, bbox[3] - bbox[1])
+
+
+def _ref_center(bbox, fn, to_ref):
+    c = _bbox_center(bbox)
+    if to_ref is None:
+        return c
+    r = to_ref(fn, [c])[0]
+    return (float(r[0]), float(r[1]))
 
 
 def _iou(b1, b2):
@@ -35,7 +53,7 @@ def _iou(b1, b2):
 
 def remove_duplicate_tracks(player_tracks, roster,
                             iou_thresh=0.35, overlap_frac=0.5,
-                            center_dist_px=45, dist_overlap_frac=0.4):
+                            center_dist_h=0.75, dist_overlap_frac=0.4):
     """Remove ghost tracks that ride on top of another (longer) track.
 
     YOLO sometimes double-detects one person; ByteTrack then gives the
@@ -44,7 +62,8 @@ def remove_duplicate_tracks(player_tracks, roster,
       - IoU: ≥overlap_frac of the track's life overlapping (IoU ≥ iou_thresh)
       - center distance: boxes can be offset enough to fail IoU while the
         ellipses/labels still stack — ≥dist_overlap_frac of the track's life
-        within center_dist_px of the longer track also marks a ghost.
+        within center_dist_h body heights of the longer track also marks
+        a ghost.
     """
     frames_of = {}
     for fn, pt in enumerate(player_tracks):
@@ -70,7 +89,8 @@ def remove_duplicate_tracks(player_tracks, roster,
                 if _iou(bp, bq) >= iou_thresh:
                     iou_hits += 1
                 cp, cq = _bbox_center(bp), _bbox_center(bq)
-                if np.hypot(cp[0] - cq[0], cp[1] - cq[1]) <= center_dist_px:
+                h = (_height(bp) + _height(bq)) / 2
+                if np.hypot(cp[0] - cq[0], cp[1] - cq[1]) <= center_dist_h * h:
                     dist_hits += 1
             is_dup = (len(shared) >= overlap_frac * len(p_frames)
                       and iou_hits >= overlap_frac * len(shared)) or \
@@ -87,7 +107,7 @@ def remove_duplicate_tracks(player_tracks, roster,
         roster.player_segments.pop(int(pid), None)
     if removed:
         print(f"  Removed {len(removed)} duplicate ghost track(s): "
-              f"{sorted(removed)}")
+              f"{sorted(int(p) for p in removed)}")
     return removed
 
 
@@ -140,8 +160,8 @@ def renumber_players(player_tracks, roster, gk_pids=(),
     return mapping
 
 
-def remove_short_tracks(player_tracks, roster, min_frames=70):
-    """Drop tracks still shorter than min_frames after merging.
+def remove_short_tracks(player_tracks, roster, min_seconds=2.8, fps=25):
+    """Drop tracks still shorter than min_seconds after merging.
 
     Whatever survives dedup+merge below ~3 seconds is either a phantom
     detection (an ellipse on empty grass) or an unattachable scrap that
@@ -151,6 +171,7 @@ def remove_short_tracks(player_tracks, roster, min_frames=70):
     for pt in player_tracks:
         for pid in pt:
             count[pid] = count.get(pid, 0) + 1
+    min_frames = int(round(min_seconds * fps))
     short = {pid for pid, n in count.items() if n < min_frames}
     for fn, pt in enumerate(player_tracks):
         for pid in short:
@@ -159,11 +180,12 @@ def remove_short_tracks(player_tracks, roster, min_frames=70):
         roster.player_teams.pop(int(pid), None)
         roster.player_segments.pop(int(pid), None)
     if short:
-        print(f"  Removed {len(short)} short leftover track(s): {sorted(short)}")
+        print(f"  Removed {len(short)} short leftover track(s): "
+              f"{sorted(int(p) for p in short)}")
     return short
 
 
-def fix_swap_pairs(player_tracks, roster, max_frame_diff=30, max_dist=300):
+def fix_swap_pairs(player_tracks, roster, max_frame_diff=30, max_dist_h=5.0):
     """Swap track data back for ID-swap pairs found by the team assigner.
 
     A swap pair is two tracks whose teams flip in mirrored directions at
@@ -197,9 +219,10 @@ def fix_swap_pairs(player_tracks, roster, max_frame_diff=30, max_dist=300):
                 if p in pt and q in pt:
                     pc = _bbox_center(pt[p]["bbox"])
                     qc = _bbox_center(pt[q]["bbox"])
-                    dist = float(np.hypot(pc[0] - qc[0], pc[1] - qc[1]))
+                    h = (_height(pt[p]["bbox"]) + _height(pt[q]["bbox"])) / 2
+                    dist = float(np.hypot(pc[0] - qc[0], pc[1] - qc[1])) / h
                     break
-            if dist is None or dist > max_dist:
+            if dist is None or dist > max_dist_h:
                 continue
             pairs.append((p, q, sf, p_before, q_before))
             used.update((p, q))
@@ -224,12 +247,13 @@ def fix_swap_pairs(player_tracks, roster, max_frame_diff=30, max_dist=300):
 
 
 def merge_fragmented_tracks(player_tracks, roster,
-                            max_gap=45, base_dist=60, per_frame_dist=4,
-                            dist_cap=160, overlap_tolerance=8):
+                            max_gap=45, base_dist_h=1.0, per_frame_dist_h=0.07,
+                            dist_cap_h=2.7, overlap_tolerance=8, to_ref=None):
     """Rename re-detected fragments to the original track's ID.
 
     A track B starting ≤max_gap frames after a same-team track A ended,
-    within base_dist + per_frame_dist*gap pixels (capped) of where A ended,
+    within base_dist_h + per_frame_dist_h*gap body heights (capped) of where
+    A ended (compared in the reference frame when to_ref is given),
     is treated as the same player. ByteTrack often spawns the replacement
     ID at the exact frame the old one dies (or a few frames before), so
     handoffs with gap 0 down to -overlap_tolerance also merge — provided
@@ -238,14 +262,18 @@ def merge_fragmented_tracks(player_tracks, roster,
     just leaves an extra ID.
     """
     first_fn, last_fn, first_pos, last_pos = {}, {}, {}, {}
+    first_h, last_h = {}, {}
     for fn, pt in enumerate(player_tracks):
         for pid, info in pt.items():
-            c = _bbox_center(info["bbox"])
             if pid not in first_fn:
                 first_fn[pid] = fn
-                first_pos[pid] = c
+                first_pos[pid] = _ref_center(info["bbox"], fn, to_ref)
+                first_h[pid] = _height(info["bbox"])
             last_fn[pid] = fn
-            last_pos[pid] = c
+    for pid, fn in last_fn.items():
+        b = player_tracks[fn][pid]["bbox"]
+        last_pos[pid] = _ref_center(b, fn, to_ref)
+        last_h[pid] = _height(b)
 
     # Tracks with an unresolved mid-video team switch are excluded: their
     # identity is already ambiguous and merging could chain the error.
@@ -275,7 +303,9 @@ def merge_fragmented_tracks(player_tracks, roster,
                 continue
             if roster.get_team(a) != b_team:
                 continue
-            allowed = min(dist_cap, base_dist + per_frame_dist * max(1, gap))
+            h = (last_h[a] + first_h[b]) / 2
+            allowed = h * min(dist_cap_h,
+                              base_dist_h + per_frame_dist_h * max(1, gap))
             d = float(np.hypot(last_pos[a][0] - first_pos[b][0],
                                last_pos[a][1] - first_pos[b][1]))
             if d > allowed:
@@ -289,8 +319,9 @@ def merge_fragmented_tracks(player_tracks, roster,
                     sep = np.mean([np.hypot(
                         *(np.array(_bbox_center(player_tracks[fn][a]['bbox']))
                           - np.array(_bbox_center(player_tracks[fn][b]['bbox']))))
+                        / _height(player_tracks[fn][a]['bbox'])
                         for fn in shared])
-                    if sep > 60:
+                    if sep > 1.0:
                         continue
             if best_d is None or d < best_d:
                 best_a, best_d = a, d
@@ -300,6 +331,7 @@ def merge_fragmented_tracks(player_tracks, roster,
             # The merged track's lifetime extends to B's end
             last_fn[parent[b]] = last_fn[b]
             last_pos[parent[b]] = last_pos[b]
+            last_h[parent[b]] = last_h[b]
 
     if not parent:
         return {}

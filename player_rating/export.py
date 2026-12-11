@@ -20,6 +20,8 @@ def build_table(stats):
             'Points': s['points'],
             'Points /10min': s['points_per_10min'],
             'Rating (0-10)': s['rating'],
+            'Confidence': s.get('confidence', ''),
+            'Rating (unshrunk)': s.get('rating_raw', ''),
             'Pass Accuracy %': (round(s['pass_accuracy'], 1)
                                 if pd.notna(s['pass_accuracy']) else ''),
             'Challenge Win %': (round(s['challenge_win_rate'], 1)
@@ -63,6 +65,7 @@ def export_all(stats, events, fps=25,
     ev_table = build_events_table(events, fps=fps)
 
     table.to_csv(csv_path, index=False)
+    ev_table.to_csv(csv_path.replace('.csv', '_events.csv'), index=False)
     try:
         with pd.ExcelWriter(xlsx_path, engine='openpyxl') as xl:
             table.to_excel(xl, sheet_name='Ratings', index=False)
@@ -81,7 +84,7 @@ def export_all(stats, events, fps=25,
     print(f"  CSV exported:   {csv_path}")
 
     cols = ['Player ID', 'Team', 'Role', 'Points', 'Points /10min',
-            'Rating (0-10)', 'Short pass', 'Long pass', 'Through ball',
+            'Rating (0-10)', 'Confidence', 'Short pass', 'Long pass', 'Through ball',
             'Intercept', 'Challenge won', 'Challenge lost', 'Dribble',
             'Distance (m)']
     print(table[cols].to_string(index=False))

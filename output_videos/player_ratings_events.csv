@@ -1,0 +1,16 @@
+Frame,Time (s),Category,Player,Other Player,Team,Grades,Detail
+9,0.4,Dribble,10,,1,10: +1.0 (Dribble),dribble/carry by 10 (10m)
+66,2.6,Short pass,10,6.0,1,10: +0.5 (Short pass),"Short pass 10 -> 6 (11.9m, gain -11.1m)"
+79,3.2,Dribble,6,,1,6: +1.0 (Dribble),dribble/carry by 6 (8m)
+137,5.5,Long pass,6,1.0,1,6: +1.0 (Long pass),"Long pass 6 -> 1 (22.2m, gain -17.1m)"
+315,12.6,Through ball,1,11.0,1,1: +1.5 (Through ball),"Through ball 1 -> 11 (36.1m, gain +36.1m)"
+381,15.2,Failed pass,11,17.0,1,11: -0.5 (Failed pass); 17: +1.0 (Intercept),"failed pass by 11, Intercept by 17 (10.2m)"
+430,17.2,Long pass,17,18.0,2,17: +1.0 (Long pass),"Long pass 17 -> 18 (14.0m, gain -12.9m)"
+462,18.5,Long pass,18,20.0,2,18: +1.0 (Long pass),"Long pass 18 -> 20 (18.0m, gain -8.7m)"
+538,21.5,Long pass,20,13.0,2,20: +1.0 (Long pass),"Long pass 20 -> 13 (20.6m, gain -12.0m)"
+579,23.2,Long pass,13,18.0,2,13: +1.0 (Long pass),"Long pass 13 -> 18 (15.3m, gain +11.0m)"
+597,23.9,Through ball,18,17.0,2,18: +1.5 (Through ball),"Through ball 18 -> 17 (19.0m, gain +16.3m)"
+652,26.1,Short pass,17,22.0,2,17: +0.5 (Short pass),"Short pass 17 -> 22 (6.6m, gain +0.1m)"
+679,27.2,Challenge,2,22.0,1,2: +1.0 (Challenge won); 22: -0.5 (Challenge lost),challenge: 2 won ball off 22
+693,27.7,Short pass,2,3.0,1,2: +0.5 (Short pass),"Short pass 2 -> 3 (12.2m, gain -12.0m)"
+722,28.9,Failed pass,3,19.0,1,3: -0.5 (Failed pass); 19: +1.0 (Intercept),"failed pass by 3, Intercept by 19 (4.3m)"

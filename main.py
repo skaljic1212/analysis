@@ -1,296 +1,337 @@
-from utils import read_video, save_video, stream_draw_save
-from trackers import Tracker
-from trackers.track_stabilizer import (fix_swap_pairs, merge_fragmented_tracks,
-                                       remove_duplicate_tracks, remove_short_tracks,
-                                       renumber_players)
-import cv2
+"""Football video analysis pipeline.
+
+    python main.py                          # sample clip, default settings
+    python main.py --video input_videos/x.mp4 --tracker botsort
+    python main.py --help
+
+Every expensive stage is cached under stubs/<video>_<hash>/ with a key that
+includes the models and parameters it depends on, so reruns are fast and a
+different video / model / setting can never pick up stale results.
+"""
+
 import json
 import os
+import pickle
+
+import cv2
 import numpy as np
+
+from geometry import (Geometry, estimate_camera_motion, keypoint_calibration,
+                      manual_calibration, translation_series, PITCH_LENGTH)
+from pitch_map import PitchMap
+from player_rating import rate_players, team_possession
+from settings import MANUAL_CALIBRATIONS, parse_args
+from speed_and_distance_estimator import SpeedAndDistance_Estimator
 from team_assigner import TeamAssigner, TeamAssignerSiglip, TeamRoster
 from team_assigner.goalkeeper import assign_goalkeeper_teams
-from player_ball_assigner import PlayerBallAssigner
-from camera_movement_estimator import CameraMovementEstimator
-from view_transformer import ViewTransformer
-from speed_and_distance_estimator import SpeedAndDistance_Estimator
-from player_rating import rate_players
-from pitch_map import PitchMap
+from trackers import Tracker
+from trackers.track_stabilizer import (fix_swap_pairs, merge_fragmented_tracks,
+                                       remove_duplicate_tracks,
+                                       remove_short_tracks, renumber_players)
+from utils import StageCache, VideoSource, stream_draw_save
 
 
-def main():
-    video_path = 'input_videos/08fd33_4.mp4'
+def assign_teams(cfg, cache, tracks_key, frames, tracks):
+    roster_path = cache.path('roster', tracks=tracks_key,
+                             siglip=cfg.use_siglip).replace('.pkl', '.json')
+    all_ids = {pid for f in tracks['players'] for pid in f}
+    roster = TeamRoster.load(roster_path) if cache.enabled else None
+    if roster is not None and roster.covers(all_ids):
+        roster.apply_to_tracks(tracks['players'], cfg.team_colors)
+        print(f"Team assignment: cached roster ({roster.summary()})")
+        return roster
 
-    # Read Video
-    video_frames = read_video(video_path)
+    assigner = None
+    if cfg.use_siglip:
+        try:
+            # raw 768-D embeddings: UMAP can distort ambiguous jerseys
+            assigner = TeamAssignerSiglip(use_umap=False)
+            assigner.fit(frames, tracks['players'], num_fit_frames=50)
+            print("Team assignment: SigLIP embedding clustering")
+        except Exception as e:  # model download / torch problems
+            print(f"SigLIP unavailable ({e}); falling back to color clustering")
+            assigner = None
+    if assigner is None:
+        assigner = TeamAssigner()
+        assigner.assign_team_color(frames, tracks['players'])
+        print("Team assignment: color clustering")
+    cadence = 15 if isinstance(assigner, TeamAssignerSiglip) else 1
+    assigner.assign_teams_to_tracks(frames, tracks['players'], cfg.team_colors,
+                                    classify_every=cadence)
+    roster = assigner.roster
+    roster.save(roster_path)
+    print(f"Team roster saved to {roster_path} ({roster.summary()})")
+    return roster
 
-    # Detect real FPS so ByteTrack's lost_track_buffer is frame-count-accurate
-    _cap = cv2.VideoCapture(video_path)
-    fps = int(round(_cap.get(cv2.CAP_PROP_FPS) or 30))
-    _cap.release()
 
-    # Initialize Tracker
-    tracker = Tracker('models/best.pt')
+def build_geometry(cfg, cache, frames, tracks, motion):
+    """Camera motion + pitch calibration -> Geometry (see geometry/)."""
+    calib, absolute = None, False
+    if cfg.pitch_model and os.path.exists(cfg.pitch_model):
+        path = cache.path('pitch_calib', model=cfg.pitch_model,
+                          every=cfg.pitch_every)
+        calib = cache.load(path)
+        if calib is None:
+            calib = keypoint_calibration(frames, cfg.pitch_model, motion,
+                                         every=cfg.pitch_every,
+                                         device=cfg.device)
+            cache.save(path, calib)
+        absolute = bool(calib)
+        print(f"Geometry: pitch keypoints calibrated {len(calib)} keyframe(s)")
+    if not calib:
+        manual = MANUAL_CALIBRATIONS.get(os.path.basename(cfg.video))
+        if manual:
+            calib = manual_calibration(manual['pixel'], manual['pitch'])
+            print("Geometry: manual 4-point calibration (relative meters)")
+        else:
+            print("Geometry: no calibration — meters estimated from player "
+                  "height (add models/pitch.pt for real pitch coordinates)")
 
-    # Stub versioned: v3 reflects imgsz=1280 detection (different tracks from v2's default res)
-    tracks = tracker.get_object_tracks(video_frames,
-                                       read_from_stub=True,
-                                       stub_path='stubs/track_stubs_v3.pkl',
-                                       fps=fps)
+    geo = Geometry(motion, calib, absolute=absolute,
+                   player_tracks=tracks['players'], frame_h=frames.height)
+    if geo.absolute:
+        inside = geo.sanity_check(tracks['players'])
+        print(f"  {inside:.0%} of player positions fall on the pitch")
+        if inside < 0.8:
+            print("  Calibration looks wrong — falling back to height-based meters")
+            geo = Geometry(motion, None, player_tracks=tracks['players'],
+                           frame_h=frames.height)
+    return geo
 
-    # Fill short player gaps (≤10 frames) before team assignment
-    tracks["players"] = tracker.interpolate_player_positions(tracks["players"])
 
-    # ------------------------------------------------------------------
-    # Assign Player Teams (runs on raw track IDs; cached in the roster stub)
-    # ------------------------------------------------------------------
-    # Fixed annotation colors (BGR): team 1 = white, team 2 = blue
-    team_annotation_colors = {1: (255, 255, 255), 2: (255, 0, 0)}
+def add_positions(tracks, geo):
+    """position (image), position_adjusted (reference frame px) and
+    position_transformed (pitch meters) for every player/referee/ball."""
+    for obj, obj_tracks in tracks.items():
+        for fn, frame in enumerate(obj_tracks):
+            if not frame:
+                continue
+            ids, pts = [], []
+            for tid, info in frame.items():
+                b = info['bbox']
+                if obj == 'ball':
+                    if info.get('lost'):
+                        info['position'] = info['position_adjusted'] = None
+                        info['position_transformed'] = None
+                        continue
+                    info['position'] = ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2)
+                    ground = ((b[0] + b[2]) / 2, b[3])  # where it touches grass
+                else:
+                    ground = ((b[0] + b[2]) / 2, b[3])  # feet
+                    info['position'] = ground
+                ids.append(tid)
+                pts.append(ground)
+            if not pts:
+                continue
+            ref = geo.to_ref(fn, pts)
+            pitch = geo.to_pitch(fn, pts)
+            for tid, r, p in zip(ids, ref, pitch):
+                frame[tid]['position_adjusted'] = r.tolist()
+                frame[tid]['position_transformed'] = p.tolist()
 
-    # Persistent roster: stores every player's team on disk so reruns skip
-    # classification entirely. Versioned alongside the track stub (v3) because
-    # track_ids are only meaningful for the tracks they were computed from.
-    roster_path = 'stubs/team_roster_v3.json'
-    all_player_ids = {pid for frame in tracks['players'] for pid in frame}
 
-    roster = TeamRoster.load(roster_path)
-    if roster is not None and roster.covers(all_player_ids):
-        roster.apply_to_tracks(tracks['players'], team_annotation_colors)
-        print(f"Team assignment: loaded stored roster ({roster.summary()})")
-    else:
-        if roster is not None:
-            print("Stored roster doesn't cover current tracks; reclassifying")
+def track_ball(cfg, cache, tracker, frames, tracks, motion):
+    deltas = translation_series(motion)
+    h, w = frames.height, frames.width
+    bdet = cfg.ball_detector if tracker.ball_model is not None else cfg.detector
+    cand = cache.load(cache.path('ball_candidates', model=bdet, imgsz=cfg.imgsz))
+    if cand is None:
+        cand = tracker.get_ball_candidates(frames)
+        cache.save(cache.path('ball_candidates', model=bdet, imgsz=cfg.imgsz), cand)
 
-        # SigLIP in raw 768-D (use_umap=False): most robust separator.
-        # UMAP to 3-D can distort the space enough to misplace ambiguous jerseys
-        # (e.g. green-and-white stripes), so UMAP is disabled.
-        USE_SIGLIP = True
-        team_assigner = None
-        if USE_SIGLIP:
-            try:
-                team_assigner = TeamAssignerSiglip(use_umap=False)
-                team_assigner.fit(video_frames, tracks['players'], num_fit_frames=50)
-                print("Team assignment: using SigLIP embedding clustering")
-            except Exception as e:
-                print(f"SigLIP team assigner unavailable ({e}); falling back to color method")
-                team_assigner = None
-        if team_assigner is None:
-            team_assigner = TeamAssigner()
-            team_assigner.assign_team_color(video_frames, tracks['players'])
-            print("Team assignment: using color clustering")
+    def select(c):
+        return tracker.select_ball_trajectory(c, tracks['players'],
+                                              camera_movement=deltas,
+                                              frame_w=w, frame_h=h,
+                                              max_interp_gap=int(2 * frames.fps))
 
-        # Color extraction is cheap — classify every frame for maximum vote accuracy.
-        # SigLIP embedding is expensive — sample every 15th frame (seen-tracking
-        # still guarantees every track_id gets at least one classification).
-        cadence = 15 if isinstance(team_assigner, TeamAssignerSiglip) else 1
-        team_assigner.assign_teams_to_tracks(video_frames, tracks['players'],
-                                             team_annotation_colors, classify_every=cadence)
+    print("Ball trajectory:")
+    tracks['ball'] = select(cand)
+    gap_stub = cache.path('ball_gap_candidates', model=bdet)
+    for _ in range(2):  # predict -> zoomed search -> reselect, twice
+        cand = tracker.detect_ball_in_gaps(frames, cand, tracks['ball'],
+                                           stub_path=gap_stub)
+        tracks['ball'] = select(cand)
+    cand = tracker.track_ball_through_gaps(frames, cand, tracks['ball'])
+    cand = tracker.track_ball_optical_flow(frames, cand, tracks['ball'])
+    cand = tracker.detect_ball_tiled(frames, cand, tracks['ball'],
+                                     stub_path=cache.path('ball_tile_candidates',
+                                                          model=bdet))
+    tracks['ball'] = select(cand)
 
-        roster = team_assigner.roster
-        roster.save(roster_path)
-        print(f"Team roster saved to {roster_path} ({roster.summary()})")
 
-    # ------------------------------------------------------------------
-    # Track stabilization: make IDs follow physical players
-    # ------------------------------------------------------------------
+def apply_overrides(cfg, roster, gk_result):
+    if not os.path.exists(cfg.overrides):
+        with open(cfg.overrides, 'w') as f:
+            json.dump({
+                "_help": ("Manual team fixes, applied last (they win over all "
+                          "automatic assignment). player_teams maps a player's "
+                          "number (shown in the video) to a team: 1 = white, "
+                          "2 = blue. swap_goalkeepers: true flips both keepers. "
+                          "Example: \"player_teams\": {\"17\": 2}"),
+                "player_teams": {},
+                "swap_goalkeepers": False,
+            }, f, indent=2)
+        print(f"Created {cfg.overrides} — edit it to fix any player's team")
+        return
+    with open(cfg.overrides) as f:
+        ov = json.load(f)
+    if ov.get('swap_goalkeepers') and gk_result:
+        for side, (pid, team) in gk_result.items():
+            roster.set_team(pid, 3 - team)
+            print(f"  Override: swapped {side} goalkeeper ({pid}) to team {3 - team}")
+    for pid, team in ov.get('player_teams', {}).items():
+        roster.set_team(int(pid), int(team))
+        print(f"  Override: player {pid} -> team {team}")
+
+
+def export_predictions(out_dir, tracks):
+    """Machine-readable predictions for tools/evaluate.py and
+    tools/export_ball_dataset.py: players in MOT format (1-based frames),
+    ball per frame as CSV, and the full tracks as a pickle."""
+    with open(os.path.join(out_dir, 'players_mot.txt'), 'w') as f:
+        for fn, frame in enumerate(tracks['players']):
+            for pid, info in frame.items():
+                x1, y1, x2, y2 = info['bbox']
+                f.write(f"{fn + 1},{int(pid)},{x1:.1f},{y1:.1f},{x2 - x1:.1f},"
+                        f"{y2 - y1:.1f},1,{int(info.get('team', -1))},-1,-1\n")
+    with open(os.path.join(out_dir, 'ball.csv'), 'w') as f:
+        f.write("frame,x,y,detected,lost,pitch_x,pitch_y\n")
+        for fn, frame in enumerate(tracks['ball']):
+            b = frame.get(1)
+            if not b:
+                f.write(f"{fn},,,0,1,,\n")
+                continue
+            x, y = (b['bbox'][0] + b['bbox'][2]) / 2, (b['bbox'][1] + b['bbox'][3]) / 2
+            p = b.get('position_transformed') or ('', '')
+            f.write(f"{fn},{x:.1f},{y:.1f},{int(bool(b.get('detected')))},"
+                    f"{int(bool(b.get('lost')))},{p[0]},{p[1]}\n")
+    with open(os.path.join(out_dir, 'tracks.pkl'), 'wb') as f:
+        pickle.dump(tracks, f)
+
+
+def main(cfg=None):
+    cfg = cfg or parse_args()
+    os.makedirs(cfg.output_dir, exist_ok=True)
+    frames = VideoSource(cfg.video)
+    fps = frames.fps
+    cache = StageCache(cfg.video, root=cfg.cache_dir, enabled=cfg.use_cache)
+    print(f"Video: {cfg.video} — {len(frames)} frames @ {fps:.2f} fps, "
+          f"{frames.width}x{frames.height}; cache {cache.dir}")
+
+    # ---------------------------------------------------------------- tracking
+    tracker = Tracker(cfg.detector, ball_model_path=cfg.ball_detector,
+                      imgsz=cfg.imgsz, det_conf=cfg.det_conf,
+                      tracker_type=cfg.tracker, device=cfg.device)
+    tracks_key = dict(model=cfg.detector, imgsz=cfg.imgsz, conf=cfg.det_conf,
+                      tracker=cfg.tracker)
+    tracks_path = cache.path('tracks', **tracks_key)
+    tracks = tracker.get_object_tracks(frames, read_from_stub=cfg.use_cache,
+                                       stub_path=tracks_path, fps=fps)
+    tracks['players'] = tracker.interpolate_player_positions(tracks['players'])
+
+    # Camera motion (pan + zoom) from background features, players masked
+    motion_path = cache.path('camera_motion', tracks=tracks_path)
+    motion = cache.load(motion_path)
+    if motion is None:
+        motion = estimate_camera_motion(frames, tracks['players'],
+                                        tracks['referees'])
+        cache.save(motion_path, motion)
+    to_ref = Geometry(motion).to_ref
+
+    # ---------------------------------------------------------------- teams
+    roster = assign_teams(cfg, cache, tracks_path, frames, tracks)
+
     print("Track stabilization:")
-    # 1. Ghost tracks: YOLO double-detections get their own short ID and
-    #    draw a second ellipse on top of a player — remove them first.
     remove_duplicate_tracks(tracks['players'], roster)
-    # 2. Collision ID swaps: exchange the underlying track data so each ID
-    #    stays on one physical player (and one team) for the whole video.
     fix_swap_pairs(tracks['players'], roster)
-    # 3. Fragmented tracks: a player re-detected under a fresh ID after a
-    #    short gap (or a brief overlap) gets his original ID back.
-    merge_fragmented_tracks(tracks['players'], roster)
-    # 4. Whatever is still shorter than ~3s is a phantom or unattachable
-    #    scrap — drop it so it neither draws nor pollutes the ratings.
-    remove_short_tracks(tracks['players'], roster)
-    # 5. Bridge the merge seams so the ellipse doesn't blink out during the gap.
-    tracks['players'] = tracker.interpolate_player_positions(tracks['players'],
-                                                             max_gap=45)
+    merge_fragmented_tracks(tracks['players'], roster, to_ref=to_ref,
+                            max_gap=int(round(1.8 * fps)))
+    remove_short_tracks(tracks['players'], roster, fps=fps)
+    tracks['players'] = tracker.interpolate_player_positions(
+        tracks['players'], max_gap=int(round(1.8 * fps)))
+    roster.apply_to_tracks(tracks['players'], cfg.team_colors)
 
-    # ------------------------------------------------------------------
-    # Goalkeepers: position-detected, assigned to the team of their nearest
-    # outfield players (jersey clustering gets keepers wrong by design —
-    # they wear different colors than their own team).
-    # ------------------------------------------------------------------
+    # ---------------------------------------------------------------- geometry
+    geo = build_geometry(cfg, cache, frames, tracks, motion)
+    add_positions(tracks, geo)
+
     print("Goalkeepers:")
     gk_result = assign_goalkeeper_teams(tracks['players'], roster)
-
-    # Friendly numbers AFTER goalkeeper correction so each team's range is
-    # final: team 1 -> 1-12, team 2 -> 13-24, keepers take 1 and 13.
-    # These are the numbers shown on the video, in the Excel, and used in
-    # team_overrides.json. Deterministic across reruns.
     mapping = renumber_players(tracks['players'], roster,
                                gk_pids=[pid for pid, _ in gk_result.values()])
     gk_result = {side: (mapping.get(pid, pid), team)
                  for side, (pid, team) in gk_result.items()}
+    apply_overrides(cfg, roster, gk_result)
+    roster.apply_to_tracks(tracks['players'], cfg.team_colors)
+    roster.save(os.path.join(cfg.output_dir, 'team_roster_final.json'))
+    print(f"Final roster ({roster.summary()})")
 
-    # ------------------------------------------------------------------
-    # Manual overrides — the "button" for fixing any wrong team by hand.
-    # Edit team_overrides.json and rerun; it wins over everything above.
-    # ------------------------------------------------------------------
-    overrides_path = 'team_overrides.json'
-    if not os.path.exists(overrides_path):
-        with open(overrides_path, 'w') as f:
-            json.dump({
-                "_help": ("Manual team fixes, applied last (they win over all "
-                          "automatic assignment). player_teams maps a player's "
-                          "ID number (shown in the video) to a team: 1 = white, "
-                          "2 = blue. swap_goalkeepers: true flips both keepers. "
-                          "Example: \"player_teams\": {\"483\": 2}"),
-                "player_teams": {},
-                "swap_goalkeepers": False,
-            }, f, indent=2)
-        print(f"Created {overrides_path} — edit it to fix any player's team by hand")
+    # ---------------------------------------------------------------- ball
+    track_ball(cfg, cache, tracker, frames, tracks, motion)
+    add_positions({'ball': tracks['ball']}, geo)
+
+    SpeedAndDistance_Estimator(fps=fps).add_speed_and_distance_to_tracks(tracks)
+
+    # ---------------------------------------------------------------- ratings
+    if geo.absolute:
+        goal_x = (0.0, PITCH_LENGTH)
     else:
-        with open(overrides_path) as f:
-            overrides = json.load(f)
-        if overrides.get('swap_goalkeepers') and gk_result:
-            for side, (pid, team) in gk_result.items():
-                roster.set_team(pid, 3 - team)
-                print(f"  Override: swapped {side} goalkeeper (track {pid}) to team {3 - team}")
-        for pid, team in overrides.get('player_teams', {}).items():
-            roster.set_team(int(pid), int(team))
-            print(f"  Override: player {pid} -> team {team}")
+        gk_x = {}
+        for side, (pid, _) in gk_result.items():
+            xs = [f[pid]['position_transformed'][0] for f in tracks['players']
+                  if pid in f and f[pid].get('position_transformed')]
+            if xs:
+                gk_x[side] = float(np.mean(xs))
+        goal_x = (gk_x['left'], gk_x['right']) if len(gk_x) == 2 else None
 
-    # Repaint every frame with the final teams and save the authoritative
-    # roster (these are the IDs/teams to score players by).
-    roster.apply_to_tracks(tracks['players'], team_annotation_colors)
-    roster.save('stubs/team_roster_final.json')
-    print(f"Final roster ({roster.summary()}) saved to stubs/team_roster_final.json")
+    stats, possession = rate_players(
+        tracks, fps=fps, gk_teams=gk_result, goal_x=goal_x, debug=cfg.debug,
+        xlsx_path=os.path.join(cfg.output_dir, 'player_ratings.xlsx'),
+        csv_path=os.path.join(cfg.output_dir, 'player_ratings.csv'))
 
-    # ------------------------------------------------------------------
-    # Positions, camera movement, view transform, speed — computed AFTER
-    # stabilization so they describe the corrected tracks.
-    # ------------------------------------------------------------------
-    tracker.add_position_to_tracks(tracks)
+    # Team ball control from the SAME smoothed possession the ratings use.
+    # 0 = nobody has the ball (loose / in the air / lost) — no longer
+    # silently credited to whoever had it last.
+    team_ctrl = np.array(team_possession(tracks['players'], possession))
+    for fn, pid in enumerate(possession):
+        if pid is not None and pid in tracks['players'][fn]:
+            tracks['players'][fn][pid]['has_ball'] = True
+    t1, t2 = int((team_ctrl == 1).sum()), int((team_ctrl == 2).sum())
+    held = max(1, t1 + t2)
+    control = {
+        "team_1_percent": round(100 * t1 / held, 2),
+        "team_2_percent": round(100 * t2 / held, 2),
+        "no_possession_percent": round(100 * (team_ctrl == 0).mean(), 2),
+        "per_frame": team_ctrl.tolist(),
+    }
+    with open(os.path.join(cfg.output_dir, 'team_ball_control.json'), 'w') as f:
+        json.dump(control, f)
+    print(f"Ball control: team 1 {control['team_1_percent']}% / team 2 "
+          f"{control['team_2_percent']}% of possessed time "
+          f"({control['no_possession_percent']}% loose/unknown)")
 
-    camera_movement_estimator = CameraMovementEstimator(video_frames[0])
-    camera_movement_per_frame = camera_movement_estimator.get_camera_movement(video_frames,
-                                                                                read_from_stub=True,
-                                                                                stub_path='stubs/camera_movement_stub.pkl')
-    camera_movement_estimator.add_adjust_positions_to_tracks(tracks, camera_movement_per_frame)
-
-    # View Trasnformer
-    view_transformer = ViewTransformer()
-    view_transformer.add_transformed_position_to_tracks(tracks)
-
-    # Ball trajectory: use ALL per-frame ball candidates (not just the
-    # highest-confidence one — that discards the real ball whenever the
-    # penalty spot scores higher) and pick the physically consistent chain.
-    frame_h, frame_w = video_frames[0].shape[:2]
-    print("Ball trajectory:")
-    # Ball caches are versioned by detector: when the dedicated ball model
-    # (models/ball.pt) appears, fresh stubs are built automatically.
-    bv = 'v2' if tracker.ball_model is not None else 'v1'
-    ball_candidates = tracker.get_ball_candidates(video_frames,
-                                                  read_from_stub=True,
-                                                  stub_path=f'stubs/ball_candidates_{bv}.pkl')
-    tracks["ball"] = tracker.select_ball_trajectory(ball_candidates,
-                                                    tracks['players'],
-                                                    camera_movement=camera_movement_per_frame,
-                                                    frame_w=frame_w, frame_h=frame_h)
-    # Predict-and-search loop: gaps are filled with motion-predicted positions
-    # (the ball keeps its momentum), a zoomed re-detection searches around each
-    # prediction, and the trajectory is re-selected so recovered detections
-    # must still fit a consistent path. Second iteration searches again with
-    # the improved predictions (cached, so repeats are cheap).
-    for _ in range(2):
-        ball_candidates = tracker.detect_ball_in_gaps(video_frames, ball_candidates,
-                                                      tracks["ball"],
-                                                      stub_path=f'stubs/ball_gap_candidates_{bv}.pkl')
-        tracks["ball"] = tracker.select_ball_trajectory(ball_candidates,
-                                                        tracks['players'],
-                                                        camera_movement=camera_movement_per_frame,
-                                                        frame_w=frame_w, frame_h=frame_h)
-
-    # Last-resort recovery for the frames that are still blind:
-    # template matching follows the white ball blob through blur the
-    # detector can't handle, and tiled native-resolution detection sweeps
-    # the whole frame. Both only add candidates — the physics-gated
-    # selection still decides what's real.
-    ball_candidates = tracker.track_ball_through_gaps(video_frames, ball_candidates,
-                                                      tracks["ball"])
-    # Optical-flow (Lucas-Kanade) forward-backward tracking: catches motion blur
-    # the template matcher's cross-correlation flattens out.
-    ball_candidates = tracker.track_ball_optical_flow(video_frames, ball_candidates,
-                                                      tracks["ball"])
-    ball_candidates = tracker.detect_ball_tiled(video_frames, ball_candidates,
-                                                tracks["ball"],
-                                                stub_path=f'stubs/ball_tile_candidates_{bv}.pkl')
-    tracks["ball"] = tracker.select_ball_trajectory(ball_candidates,
-                                                    tracks['players'],
-                                                    camera_movement=camera_movement_per_frame,
-                                                    frame_w=frame_w, frame_h=frame_h)
-
-    # Speed and distance estimator
-    speed_and_distance_estimator = SpeedAndDistance_Estimator()
-    speed_and_distance_estimator.add_speed_and_distance_to_tracks(tracks)
-
-    # Assign Ball Aquisition
-    player_assigner =PlayerBallAssigner()
-    team_ball_control= []
-    for frame_num, player_track in enumerate(tracks['players']):
-        ball_bbox = tracks['ball'][frame_num][1]['bbox']
-        assigned_player = player_assigner.assign_ball_to_player(player_track, ball_bbox)
-
-        if assigned_player != -1:
-            player_team = tracks['players'][frame_num][assigned_player].get('team', 1)
-            if player_team not in (0,):  # skip referees (team=0)
-                tracks['players'][frame_num][assigned_player]['has_ball'] = True
-                team_ball_control.append(player_team)
-            else:
-                team_ball_control.append(team_ball_control[-1] if team_ball_control else 1)
-        else:
-            # Default to team 1 if no prior frame exists yet
-            team_ball_control.append(team_ball_control[-1] if team_ball_control else 1)
-    team_ball_control= np.array(team_ball_control)
-
-    # Export ball control (not drawn on the video anymore): per-frame team
-    # in possession plus overall percentages, for later analysis.
-    t1_frames = int((team_ball_control == 1).sum())
-    t2_frames = int((team_ball_control == 2).sum())
-    with open('output_videos/team_ball_control.json', 'w') as f:
-        json.dump({
-            "team_1_percent": round(100 * t1_frames / len(team_ball_control), 2),
-            "team_2_percent": round(100 * t2_frames / len(team_ball_control), 2),
-            "per_frame": team_ball_control.tolist(),
-        }, f)
-    print(f"Ball control exported to output_videos/team_ball_control.json "
-          f"(team 1: {100*t1_frames/len(team_ball_control):.1f}%, "
-          f"team 2: {100*t2_frames/len(team_ball_control):.1f}%)")
-
-    # Player ratings: possession -> events -> movement -> points & 0-10 rating.
-    # Exports output_videos/player_ratings.xlsx (+ .csv). debug=True prints
-    # every detected event with its frame number for manual verification.
-    # gk_result supplies keeper identities and each team's attack direction.
-    rate_players(tracks, fps=fps, gk_teams=gk_result, frame_w=frame_w, debug=True)
-
-    # Smooth bboxes for drawing only (kills ellipse jitter; analysis untouched)
-    tracker.add_smoothed_bboxes(tracks['players'])
-    tracker.add_smoothed_bboxes(tracks['referees'])
-
-    # Top-down average-position map (formation chart), self-calibrated along
-    # the pitch length using the two goalkeepers as anchors. Pixels-free, so
-    # do it before we drop the decoded frames.
+    # ---------------------------------------------------------------- outputs
+    export_predictions(cfg.output_dir, tracks)
     pitch_map = PitchMap()
-    gk_pids = {side: pid for side, (pid, _) in gk_result.items()}
-    pitch_map.calibrate(tracks['players'], view_transformer,
-                        gk_left=gk_pids.get('left'), gk_right=gk_pids.get('right'))
-    cv2.imwrite('assets/player_map.png',
-                pitch_map.average_position_map(tracks['players']))
-    print("Pitch map: average-position map saved to assets/player_map.png")
+    pitch_map.calibrate(tracks['players'], absolute=geo.absolute,
+                        gk_left=dict((s, p) for s, (p, _) in gk_result.items()).get('left'),
+                        gk_right=dict((s, p) for s, (p, _) in gk_result.items()).get('right'))
+    map_path = os.path.join(cfg.output_dir, 'player_map.png')
+    cv2.imwrite(map_path, pitch_map.average_position_map(tracks['players']))
+    print(f"Pitch map: {map_path}")
 
-    # Draw + save by streaming: free the decoded input, then re-read the source
-    # frame-by-frame, annotate, write, discard. Avoids holding a second full
-    # copy of the (annotated) video in RAM — the old peak that capped clip length.
-    # (camera-movement and speed/distance overlays intentionally not drawn — they
-    # cluttered the video; the data is still computed and available in tracks)
-    del video_frames
-    stream_draw_save(video_path,
-                     lambda frame, i: tracker.draw_frame(frame, tracks, i),
-                     'output_videos/output_video.mp4', fps=fps)
+    if cfg.draw_video:
+        tracker.add_smoothed_bboxes(tracks['players'])
+        tracker.add_smoothed_bboxes(tracks['referees'])
+        out = os.path.join(cfg.output_dir, 'output_video.mp4')
+        stream_draw_save(cfg.video,
+                         lambda frame, i: tracker.draw_frame(frame, tracks, i),
+                         out, fps=fps)
+        print(f"Video: {out}")
+    frames.close()
+    return tracks, stats
+
 
 if __name__ == '__main__':
     main()

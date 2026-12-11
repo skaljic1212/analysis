@@ -29,7 +29,8 @@ class TeamAssignerSiglip:
         from transformers import AutoImageProcessor, SiglipVisionModel
 
         self.torch = torch
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self.device = device or ("cuda" if torch.cuda.is_available() else
+                                 "mps" if torch.backends.mps.is_available() else "cpu")
         self.processor = AutoImageProcessor.from_pretrained(model_name)
         self.model = SiglipVisionModel.from_pretrained(model_name).to(self.device).eval()
 

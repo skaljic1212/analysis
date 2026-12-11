@@ -32,7 +32,7 @@ _Practical Application of AI (PAAI) — University of Sarajevo_
 
 ![Annotated output](assets/annotated_frame.jpg)
 
-_Annotated output — team-colored ellipses with stable numbers (white team 1–12, green team 13–24), referees unnumbered, ball marker in green._
+_Annotated output — team-colored ellipses with stable numbers (white team 1–12, blue team 13–24), referees unnumbered, ball marker in green, triangle over the player in possession._
 
 </div>
 
@@ -45,7 +45,7 @@ _Annotated output — team-colored ellipses with stable numbers (white team 1–
 | **Detection + Tracking** | Fine-tuned YOLO at 1280px + ByteTrack, with stub caching for instant reruns                                      |
 | **Team Assignment**      | SigLIP vision embeddings + KMeans, collision-aware voting, automatic goalkeeper correction                       |
 | **Stable Identities**    | Ghost-track removal, collision ID-swap repair, fragment merging — numbers persist for scoring                    |
-| **Ball Trajectory**      | Full candidate sets, penalty-spot blacklist, physics-gated path selection, template tracking, tiled re-detection |
+| **Ball Trajectory**      | Full candidate sets, penalty-spot blacklist, physics-gated path selection, template + optical-flow tracking, tiled re-detection |
 | **Event Detection**      | Passes (short/long/through), challenges, pressure, interceptions, link-up play, dribbles                         |
 | **Player Ratings**       | A-style accumulated grades (+/− per action) and a role-normalized 0–10 rating, exported to **Excel**             |
 | **Tactical Map**         | Top-down formation chart of average player positions, goalkeeper-anchored self-calibration                       |
@@ -57,61 +57,77 @@ _Annotated output — team-colored ellipses with stable numbers (white team 1–
 ## 🚀 Quick Start
 
 ```bash
-# 1. Install dependencies (Python 3.10+)
+# 1. Install pinned dependencies (Python 3.10+)
+python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Download the large files (links below) and place them:
-#    models/best.pt            <- trained YOLO model
-#    input_videos/08fd33_4.mp4 <- sample match clip
+# 2. Download models + sample clip (Google Drive, via gdown)
+./tools/download_assets.sh
 
-# 3. Run the full pipeline
+# 3. Run the full pipeline on the sample clip
 python main.py
+
+# ... or on any other broadcast clip, with any option
+python main.py --video input_videos/my_match.mp4 --tracker botsort --device mps
+python main.py --help
 ```
 
-**Everything heavy is cached in `stubs/`** (and the caches for the sample clip ship with this repo), so runs take about a minute. Only a _brand-new_ video pays the one-time detection cost (~1 h on CPU, minutes on a GPU) — after that it's cached too.
+Every heavy stage is cached under `stubs/<video>_<content-hash>/`, and each
+cache file name also encodes the model weights and parameters it depends on.
+A different video, detector or setting therefore gets fresh results, never
+another run's leftovers. The sample clip's caches ship with the repo, so the
+first run takes about 1–2 minutes. A new video pays the detection cost once.
 
-### 📥 Download large files (GitHub size limits)
+### 📥 Large files (GitHub size limits) — fetched by `tools/download_assets.sh`
 
-| File                                              | Size   | Link                                                                                               |
-| ------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------- |
-| `models/best.pt` — trained YOLO model             | 186 MB | [Google Drive](https://drive.google.com/file/d/1BahaQ-U5Wxkmz9xcK5NRn4koFpV-tbya/view?usp=sharing) |
-| `input_videos/08fd33_4.mp4` — sample clip         | 19 MB  | [Google Drive](https://drive.google.com/file/d/1S80r2fIoa7ZjSjPaWZqK3G5RcZ4tek8H/view?usp=sharing) |
-| `output_videos/output_video.avi` — example result | 66 MB  | [Google Drive](https://drive.google.com/file/d/1l0kfQ4lQmeCzMUytLLbtZkYfzBRH_Y14/view?usp=sharing) |
-| `models/ball.pt` — trained YOLO model             | 23 MB  | [Google Drive](https://drive.google.com/file/d/1aDfTlM0zz4jMxbvkIx3Ro3PLZjRzhLZT/view?usp=sharing) |
+| File                                      | Size   | Link                                                                                               |
+| ----------------------------------------- | ------ | -------------------------------------------------------------------------------------------------- |
+| `models/best.pt` — player/ref/ball YOLO   | 186 MB | [Google Drive](https://drive.google.com/file/d/1BahaQ-U5Wxkmz9xcK5NRn4koFpV-tbya/view?usp=sharing) |
+| `models/ball.pt` — dedicated ball YOLO    | 23 MB  | [Google Drive](https://drive.google.com/file/d/1aDfTlM0zz4jMxbvkIx3Ro3PLZjRzhLZT/view?usp=sharing) |
+| `models/pitch.pt` — 32 pitch keypoints    | 134 MB | from [roboflow/sports](https://github.com/roboflow/sports) (MIT)                                    |
+| `input_videos/08fd33_4.mp4` — sample clip | 19 MB  | [Google Drive](https://drive.google.com/file/d/1S80r2fIoa7ZjSjPaWZqK3G5RcZ4tek8H/view?usp=sharing) |
 
-### 📦 Outputs
+### 📦 Outputs (in `--output-dir`, default `output_videos/`)
 
-| File                                   | Content                                       |
-| -------------------------------------- | --------------------------------------------- |
-| `output_videos/output_video.avi`       | annotated match video                         |
-| `output_videos/player_ratings.xlsx`    | **Ratings** sheet + **Events** audit sheet    |
-| `output_videos/player_ratings.csv`     | ratings table as CSV                          |
-| `output_videos/team_ball_control.json` | possession % and per-frame team in possession |
-| `stubs/team_roster_final.json`         | definitive player number → team mapping       |
+| File                         | Content                                                                    |
+| ---------------------------- | -------------------------------------------------------------------------- |
+| `output_video.mp4`           | annotated match video                                                      |
+| `player_ratings.xlsx`        | **Ratings** sheet (with a confidence label) + **Events** audit sheet       |
+| `player_ratings.csv`         | ratings table as CSV (+ `player_ratings_events.csv`)                       |
+| `team_ball_control.json`     | possession %, loose-ball %, and the team in possession for each frame (0 = nobody) |
+| `team_roster_final.json`     | definitive player number → team mapping                                    |
+| `player_map.png`             | average-position formation map in real pitch coordinates                   |
+| `players_mot.txt`, `ball.csv`| machine-readable predictions for `tools/evaluate.py`                       |
 
 ---
 
 ## 🔬 Pipeline
 
 ```
-input video
-   ├─ 1. Detect + track ......... YOLO @1280px + ByteTrack          [cached]
-   ├─ 2. Team assignment ........ SigLIP embeddings + KMeans,
-   │                              collision-aware voting             [cached]
-   ├─ 3. Track stabilization .... ghost dedup · ID-swap repair ·
-   │                              fragment merging · phantom removal
-   ├─ 4. Goalkeepers ............ position detection + deepest-
-   │                              defender goal-ownership vote
-   ├─ 5. Renumbering ............ team 1 → 1-12, team 2 → 13-24
-   ├─ 6. Manual overrides ....... team_overrides.json
-   ├─ 7. Geometry ............... camera motion, pitch homography,
-   │                              speed & distance
+input video (decoded lazily — RAM no longer grows with clip length)
+   ├─ 1. Detect + track ......... YOLO @1280px + ByteTrack or BoT-SORT+ReID [cached]
+   ├─ 2. Camera motion .......... RANSAC similarity per frame (pan, tilt,
+   │                              ZOOM), players masked                     [cached]
+   ├─ 3. Team assignment ........ SigLIP embeddings + KMeans,
+   │                              collision-aware voting                    [cached]
+   ├─ 4. Track stabilization .... ghost dedup · ID-swap repair · fragment
+   │                              merging — thresholds in BODY HEIGHTS,
+   │                              positions compared in the reference frame
+   ├─ 5. Geometry ............... pitch keypoint model → homography per
+   │                              keyframe, chained through camera motion →
+   │                              every position in real pitch meters       [cached]
+   ├─ 6. Goalkeepers ............ deepest-on-pitch detection + deepest-
+   │                              defender goal-ownership vote (pitch x)
+   ├─ 7. Renumbering + overrides  team 1 → 1-12, team 2 → 13-24; team_overrides.json
    ├─ 8. Ball trajectory ........ candidates → blacklist → DP path →
-   │                              zoomed/tiled/template recovery     [cached]
+   │                              zoomed/tiled/template/optical-flow recovery;
+   │                              gaps > 2 s marked "lost", not invented   [cached]
    ├─ 9. Events & ratings ....... possession → events → grades → Excel
-   └─ 10. Render ................ smoothed ellipses → output video
-                                  + top-down formation map
+   │                              (all thresholds in meters and seconds)
+   └─ 10. Render ................ smoothed ellipses → output video + map
 ```
+
+**Geometry is the backbone.** Each stage asks `geometry.Geometry` where things are in meters. It never compares raw pixels, so the same thresholds work at any zoom level, camera angle, frame rate or video. If `models/pitch.pt` is missing, it falls back to a manual 4-point calibration (`settings.py`). If that's missing too, it estimates meters from player height: an upright player's box is about 1.85 m, fitted per frame as a function of image y to account for perspective.
 
 ### 💡 Key Insight — trackers lie, post-processing fixes them
 
@@ -125,7 +141,7 @@ Three problems no off-the-shelf tracker solves out of the box, and how we solved
 
 ![Ball tracking](assets/ball_tracking.jpg)
 
-_The ball marker stays locked through chases — 666 of 750 frames are real detections, the rest are momentum-predicted and anchored to players' feet._
+_The ball marker stays locked through chases. 713 of 750 frames are real detections; the rest are momentum-predicted and anchored to players' feet._
 
 </div>
 
@@ -135,29 +151,31 @@ _The ball marker stays locked through chases — 666 of 750 frames are real dete
 
 | Metric                       |  Naive baseline   |                 Final system                 |
 | ---------------------------- | :---------------: | :------------------------------------------: |
-| Real ball detections         |     377 / 750     |             **666 / 750 (89%)**              |
+| Real ball detections         |     377 / 750     |             **713 / 750 (95%)**              |
 | Longest ball blind-spot      |     80 frames     |             **9 frames (~⅓ s)**              |
-| Trajectory jumps > 80 px     |        15+        |                    **1**                     |
+| Trajectory jumps > 80 px     |        15+        |                    **0**                     |
 | Frames stuck on penalty spot |       many        |                    **0**                     |
 | Player identities            | 98 fragmented IDs | **23 stable IDs** (11 + 12, one known split) |
 | Referees                     | mixed into teams  |         **3, correctly unnumbered**          |
 | Team assignment flicker      |     constant      |   **zero** (one team per player per match)   |
+| Pitch calibration            | 4 hand-picked pts |  **75 keyframes, 100% of players on pitch**  |
+| Camera motion                | largest-feature px |      **pan + tilt + zoom (RANSAC)**         |
 
 <div align="center">
 
 ![Ball coverage by stage](assets/ball_coverage.png)
 
-_Each pipeline stage recovers more of the ball — from 50% with naive best-per-frame filtering to 89% real detections._
+_Each pipeline stage recovers more of the ball. Naive best-per-frame filtering finds it in 50% of frames; the previous version reached 89% (figure). With correct camera-motion compensation, the trajectory selector now reaches 95% real detections._
 
 </div>
 
-Team ball control on the sample clip: **52.1% vs 47.9%**, with 26 detected events fully auditable in the Excel **Events** sheet (frame number + timestamp each).
+Team ball control on the sample clip: **58.8% vs 41.2%** of possessed time. For 28% of the clip the ball is loose, in the air or unknown, and those frames are no longer credited to whoever touched it last. There are 15 detected events, each auditable in the Excel **Events** sheet with its frame number and timestamp. The previous pixel-based version reported 26 events. The new thresholds are in meters, and pass length is measured from passer to receiver. Use `tools/evaluate.py` against hand labels to decide which version is closer to the truth.
 
 <div align="center">
 
 ![Average player positions](assets/player_map.png)
 
-_Average player positions projected onto a top-down pitch — keepers 1 and 13 anchor the projection at their goals._
+_Average player positions in real pitch coordinates, from the pitch keypoint calibration. Keepers 1 and 13 sit at their own goals without any manual anchoring._
 
 </div>
 
@@ -165,7 +183,7 @@ _Average player positions projected onto a top-down pitch — keepers 1 and 13 a
 
 ![Possession timeline](assets/possession_timeline.png)
 
-_Possession over time — white dominates the opening build-up, green takes over mid-clip._
+_Possession over time: white dominates the opening build-up and blue takes over mid-clip. Yellow marks loose or unknown ball._
 
 </div>
 
@@ -177,9 +195,9 @@ Every action earns an A-style grade in 0.5 steps — good actions add, bad subtr
 
 | Category             |    Grade    | Detected as                                  |
 | -------------------- | :---------: | -------------------------------------------- |
-| Short pass           |    +0.5     | completed pass < ~13 m                       |
-| Long pass            |    +1.0     | completed pass ≥ ~13 m                       |
-| Through ball         |    +1.5     | large forward gain toward the opponent goal  |
+| Short pass           |    +0.5     | completed pass < 13 m (passer → receiver)    |
+| Long pass            |    +1.0     | completed pass ≥ 13 m                        |
+| Through ball         |    +1.5     | ≥ 12 m forward gain toward the opponent goal |
 | Under pressure       |    +0.5     | bonus — opponent at the ball during the pass |
 | Failed pass          | −0.5 / −1.0 | possession lost via a traveled ball          |
 | Intercept            |    +1.0     | cutting that pass out (always standalone)    |
@@ -191,7 +209,9 @@ Every action earns an A-style grade in 0.5 steps — good actions add, bad subtr
 | Dribble / att 1v1    |    +1.0     | carrying the ball ≥ ~8 m in one spell        |
 | Pace (sprint)        |    +0.25    | > 20 km/h sustained                          |
 
-The **0–10 rating** normalizes per-minute rates (points, pass accuracy, challenge win rate, distance, sprints) **within role groups** — GK / defender / midfielder / attacker, inferred from average depth — so keepers are never compared to strikers and short appearances aren't punished.
+The **0–10 rating** normalizes per-minute rates (points, pass accuracy, challenge win rate, distance, sprints) **within role groups**: GK, defender, midfielder or attacker, inferred from average depth on the pitch. Keepers are never compared to strikers.
+
+**Small samples are handled honestly.** With *n* graded actions, the rating keeps only *n / (n + 6)* of its distance from a neutral 5.0. A single won challenge in 30 seconds can no longer produce a 7.6. Each row also carries a **Confidence** label (low / medium / high, from actions and minutes) and the unshrunk rating for reference. On a 30-second clip every player is "low" confidence, which is the truthful answer.
 
 <div align="center">
 
@@ -201,7 +221,7 @@ _Final ratings for the sample clip — every bar traces back to graded, frame-st
 
 </div>
 
-> ⚙️ Every grade value, weight, and threshold lives in [`player_rating/config.py`](player_rating/config.py). Set `debug=True` in `main.py` to print every event with its frame number for manual verification.
+> ⚙️ Every grade value, weight, and threshold lives in [`player_rating/config.py`](player_rating/config.py). Run `python main.py --debug` to print every event with its frame number for manual verification.
 
 ### 🔧 Fixing mistakes by hand
 
@@ -209,7 +229,7 @@ _Final ratings for the sample clip — every bar traces back to graded, frame-st
 
 ```json
 {
-  "player_teams": { "17": 1 }, // force player 17 (video number) to team 1
+  "player_teams": { "17": 1 }, // force player 17 (video number) to team 1 (white; 2 = blue)
   "swap_goalkeepers": true // flip both keepers at once
 }
 ```
@@ -221,43 +241,57 @@ _Final ratings for the sample clip — every bar traces back to graded, frame-st
 ```
 analysis/
 ├── main.py                        ← pipeline orchestration
+├── settings.py                    ← all run options (CLI: python main.py --help)
+├── geometry/
+│   ├── camera_motion.py           ← pan/tilt/zoom per frame (RANSAC similarity)
+│   ├── pitch.py                   ← pitch keypoint / manual calibration
+│   └── geometry.py                ← pixels → pitch meters, distances, scale
 ├── trackers/
-│   ├── tracker.py                 ← YOLO+ByteTrack, ball trajectory, drawing
+│   ├── tracker.py                 ← detection, ByteTrack / BoT-SORT, ball trajectory, drawing
+│   ├── detector.py                ← YOLO (*.pt) and RF-DETR (*.pth) backends
+│   ├── botsort_reid.yaml          ← BoT-SORT + appearance ReID config
 │   └── track_stabilizer.py        ← dedup, swap-fix, merging, renumbering
-├── team_assigner/
-│   ├── team_assigner_siglip.py    ← SigLIP embedding team classification
-│   ├── team_assigner.py           ← color-clustering fallback
-│   ├── team_roster.py             ← persistent player→team roster
-│   ├── goalkeeper.py              ← GK detection + goal-ownership vote
-│   └── occlusion.py               ← collision-frame detection
-├── player_rating/
-│   ├── config.py                  ← ALL grades, weights, thresholds
-│   ├── possession.py              ← smoothed per-frame possession
-│   ├── events.py                  ← pass/duel/dribble/link-up detection
-│   ├── movement.py                ← distance, sprints (pitch meters)
-│   ├── rating.py                  ← points, roles, 0-10 rating
-│   └── export.py                  ← Excel/CSV export
-├── pitch_map/                     ← top-down player map (formation chart)
-├── camera_movement_estimator/     ← optical-flow camera compensation
-├── view_transformer/              ← pixel → pitch-meter homography
-├── speed_and_distance_estimator/  ← per-player speed & distance
-├── player_ball_assigner/          ← ball-to-player assignment
-├── utils/                         ← video & bbox helpers
-├── training/                      ← notebook used to train models/best.pt
-├── stubs/                         ← cached computation (ships with repo)
-├── assets/                        ← README images & generated maps
-├── poster/                        ← project poster
-└── requirements.txt
+├── team_assigner/                 ← SigLIP/color teams, roster, goalkeepers
+├── player_rating/                 ← possession, events, movement, ratings, export
+├── pitch_map/                     ← top-down formation map
+├── speed_and_distance_estimator/  ← per-player speed & distance (real fps)
+├── tools/
+│   ├── download_assets.sh         ← fetch models + sample clip
+│   ├── evaluate.py                ← score against hand-labelled ground truth
+│   ├── label_ball.py              ← click-to-label ball ground truth
+│   └── export_ball_dataset.py     ← self-labelled ball dataset for fine-tuning
+├── training/
+│   ├── train_detector.py          ← YOLO26 / RF-DETR training at 1280 px
+│   └── football_training_yolo_v5.ipynb  ← original training notebook
+├── tests/                         ← pytest unit tests (python -m pytest)
+├── utils/                         ← lazy VideoSource, content-hashed cache
+└── stubs/                         ← cached computation (ships with repo)
 ```
 
 ---
 
-## ♻️ Reproducibility
+## 📏 Measuring Accuracy
 
-- ✅ Deterministic stabilization & renumbering — reruns produce identical player numbers
-- ✅ All heavy computation cached in `stubs/` and shipped with the repo
-- ✅ Fixed random seeds in clustering (KMeans `random_state=0`)
-- ✅ Every detected event traceable to a frame number in the Events sheet
+The numbers above are the pipeline measuring itself. To measure against reality, label 2–3 clips once:
+
+```bash
+python tools/label_ball.py input_videos/08fd33_4.mp4 gt/08fd33_4/ball.csv --every 5   # ~10 min
+# players: annotate in CVAT, export "MOT 1.1" → gt/08fd33_4/players_mot.txt
+# events:  gt/08fd33_4/events.csv with columns frame,category
+python tools/evaluate.py --gt-ball gt/08fd33_4/ball.csv \
+    --gt-players gt/08fd33_4/players_mot.txt --gt-events gt/08fd33_4/events.csv
+```
+
+This reports ball recall and precision, MOTA, IDF1 and ID switches, and per-category event precision and recall. Rerun it after every change so you know whether the change actually helped.
+
+## 🎯 Better Detectors
+
+`models/best.pt` is YOLOv5x trained at 640 px but run at 1280 px. That resolution mismatch is on a large, slow architecture. `training/train_detector.py` retrains at 1280 px with:
+
+- **YOLO26** (`yolo26m.pt`): a drop-in replacement for the Ultralytics API, NMS-free, and the fastest on CPU
+- **RF-DETR** (`pip install rfdetr`): the best COCO accuracy per millisecond on GPU (Medium is about 54.7 AP at about 4.4 ms on a T4). `.pth` checkpoints load automatically through `trackers/detector.py`.
+
+Train on a GPU (a Colab T4 is enough), then run `python main.py --detector <weights>`. Feed the detector its own failures with `tools/export_ball_dataset.py`.
 
 ---
 
@@ -265,18 +299,16 @@ analysis/
 
 **What we learned:**
 
-- **Post-processing beats raw model power** — the same YOLO model went from losing the ball for seconds to 89% real coverage purely through candidate selection, physics gating, and targeted re-detection.
-- **Identity is the hard part** — detection is easy; keeping number 17 on the same human for 750 frames through collisions and occlusion is where the real engineering went.
-- **Domain priors are free accuracy** — the offside rule assigns goalkeepers, momentum predicts the invisible ball, and "a hidden ball is at someone's feet" fixes wandering markers.
+- **Post-processing beats raw model power.** Candidate selection, physics gating and targeted re-detection recover most of the ball that a single best-per-frame detection loses.
+- **Identity is the hard part.** Detection is easy. Keeping number 17 on the same person through collisions and occlusion is where the engineering goes.
+- **Geometry first.** Pixel thresholds silently break when the camera zooms. Converting everything to pitch meters made the analysis independent of the camera.
+- **Domain priors are free accuracy.** The offside rule identifies goalkeepers, momentum predicts the hidden ball, and a hidden ball is usually at someone's feet.
 
-**Next steps:**
+**Known limits / next steps:**
 
-- 🎥 Longer footage — chunked processing for full halves (the current pipeline is RAM-bound to short clips)
-- 🔍 Fine-tune the detector on its own failures — [`tools/export_ball_dataset.py`](tools/export_ball_dataset.py)
-  exports a self-labeled YOLO dataset (335 auto-labeled frames + the 84 known
-  failure frames for manual ball boxes) with ready-to-run Colab instructions
-- 👕 Jersey-number OCR for true re-identification after long absences
-- 🥅 Shots, saves, aerials — event types needing goal & ball-height context
+- Ball height is not estimated: a lofted ball projects onto the ground plane, which mostly keeps it from counting as "at someone's feet", but passes in the air are measured as ground distance.
+- Re-identification after long absences (a player off screen for more than about 2.5 s) still creates a new ID. Jersey-number OCR would fix it.
+- Shots, saves and aerial duels need goal and ball-height context.
 
 ---
 

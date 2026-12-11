@@ -1,5 +1,5 @@
-from ultralytics import YOLO
 import supervision as sv
+from .detector import load_detector, to_supervision
 import pickle
 import os
 import numpy as np
@@ -9,18 +9,36 @@ import sys
 sys.path.append('../')
 from utils import get_center_of_bbox, get_bbox_width, get_foot_position
 
+TRACKER_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
 class Tracker:
-    def __init__(self, model_path, ball_model_path='models/ball.pt'):
-        self.model = YOLO(model_path)
+    def __init__(self, model_path, ball_model_path='models/ball.pt',
+                 imgsz=1280, det_conf=0.1, tracker_type='bytetrack',
+                 device=None):
+        """
+        imgsz:        detector input size. 1280 keeps distant players and the
+                      ball visible; the detector should be TRAINED at the same
+                      size (see training/train_detector.py).
+        tracker_type: 'bytetrack' (supervision, motion only) or 'botsort'
+                      (Ultralytics BoT-SORT with appearance ReID — far fewer
+                      ID switches/fragments when players cross or leave view).
+        """
+        self.model_path = model_path
+        self.imgsz = imgsz
+        self.det_conf = det_conf
+        self.tracker_type = tracker_type
+        self.device = device
+        self.model = load_detector(model_path)
         # Optional dedicated ball-only detector (see ball_only_dataset/
         # README_TRAINING.md). When present it powers the ball-candidate
         # searches; players/teams/referees stay on the main model.
         self.ball_model = None
         if ball_model_path and os.path.exists(ball_model_path):
-            self.ball_model = YOLO(ball_model_path)
+            self.ball_model = load_detector(ball_model_path)
             print(f"Dedicated ball detector loaded: {ball_model_path}")
 
-    def add_position_to_tracks(sekf,tracks):
+    def add_position_to_tracks(self, tracks):
         for object, object_tracks in tracks.items():
             for frame_num, track in enumerate(object_tracks):
                 for track_id, track_info in track.items():
@@ -37,7 +55,9 @@ class Tracker:
         detections = []
         for i in range(0, len(frames), batch_size):
             # imgsz=1280 improves recall for small/distant players; costs ~30% more inference time vs default 640
-            detections_batch = self.model.predict(frames[i:i+batch_size], conf=0.1, iou=0.5, imgsz=1280)
+            detections_batch = self.model.predict(frames[i:i+batch_size], conf=self.det_conf,
+                                                  iou=0.5, imgsz=self.imgsz,
+                                                  device=self.device, verbose=False)
             detections += detections_batch
         return detections
 
@@ -59,7 +79,8 @@ class Tracker:
         detector = self.ball_model or self.model
         for i in range(0, len(frames), batch_size):
             batch = detector.predict(frames[i:i+batch_size], conf=conf,
-                                     iou=0.5, imgsz=1280)
+                                     iou=0.5, imgsz=self.imgsz,
+                                     device=self.device, verbose=False)
             for det in batch:
                 names_inv = {v: k for k, v in det.names.items()}
                 ball_cls = names_inv['ball']
@@ -78,7 +99,7 @@ class Tracker:
 
     def select_ball_trajectory(self, candidates, player_tracks,
                                camera_movement=None,
-                               frame_w=1920, frame_h=1080):
+                               frame_w=1920, frame_h=1080, max_interp_gap=50):
         """Pick one physically consistent ball path through all candidates.
 
         1. Drop frame-edge candidates (corner flags, broadcast graphics).
@@ -88,7 +109,10 @@ class Tracker:
            a parked ball, not paint.
         3. Dynamic programming: choose the candidate chain maximizing
            confidence while only allowing plausible ball speed between picks.
-        4. Interpolate the remaining gaps.
+        4. Interpolate the remaining gaps. Gaps longer than max_interp_gap
+           frames (~2 s) are marked 'lost': the interpolated box is kept only
+           as a search hint for the recovery passes — analysis and drawing
+           treat the ball as unknown there instead of inventing a path.
         """
         n = len(candidates)
         if camera_movement is not None:
@@ -144,26 +168,40 @@ class Tracker:
         # impossible links (>2x budget + 200) are forbidden.
         CONF_BONUS = 40.0
         MAX_LINK_GAP = 60
-        score = [nd[3] * CONF_BONUS for nd in nodes]
-        prev = [-1] * len(nodes)
-        for j in range(len(nodes)):
-            fj, xj, yj = nodes[j][0], nodes[j][1], nodes[j][2]
-            for i in range(j - 1, -1, -1):
-                fi = nodes[i][0]
-                gap = fj - fi
-                if gap == 0:
-                    continue
-                if gap > MAX_LINK_GAP:
-                    break
-                d = float(np.hypot(xj - nodes[i][1], yj - nodes[i][2]))
-                allowed = 25.0 * gap + 30.0
-                if d > 2 * allowed + 200:
-                    continue
-                penalty = max(0.0, d - allowed) * 0.5
-                cand = score[i] + nodes[j][3] * CONF_BONUS - penalty
-                if cand > score[j]:
-                    score[j] = cand
-                    prev[j] = i
+        # Vectorized over predecessors: for each node j, all earlier nodes
+        # within MAX_LINK_GAP frames are scored at once (linear in video
+        # length instead of a pure-Python double loop).
+        m = len(nodes)
+        F = np.array([nd[0] for nd in nodes], dtype=np.int64)
+        X = np.array([nd[1] for nd in nodes], dtype=float)
+        Y = np.array([nd[2] for nd in nodes], dtype=float)
+        C = np.array([nd[3] for nd in nodes], dtype=float)
+        score = C * CONF_BONUS
+        prev = np.full(m, -1, dtype=np.int64)
+        lo = 0
+        for j in range(m):
+            fj = F[j]
+            while lo < j and fj - F[lo] > MAX_LINK_GAP:
+                lo += 1
+            # candidates i in [lo, j) with F[i] < fj
+            hi = np.searchsorted(F, fj, side='left')
+            if hi <= lo:
+                continue
+            gap = fj - F[lo:hi]
+            d = np.hypot(X[j] - X[lo:hi], Y[j] - Y[lo:hi])
+            allowed = 25.0 * gap + 30.0
+            ok = d <= 2 * allowed + 200
+            if not ok.any():
+                continue
+            cand = score[lo:hi] + C[j] * CONF_BONUS \
+                - np.maximum(0.0, d - allowed) * 0.5
+            cand[~ok] = -np.inf
+            k = len(cand) - 1 - int(np.argmax(cand[::-1]))  # ties: latest i
+            if cand[k] > score[j]:
+                score[j] = cand[k]
+                prev[j] = lo + k
+        score = score.tolist()
+        prev = prev.tolist()
 
         chosen = {}
         if nodes:
@@ -237,11 +275,29 @@ class Tracker:
         cy_s = ((df['y1'] + df['y2']) / 2).rolling(5, center=True, min_periods=1).mean()
         w_s = (df['x2'] - df['x1']).rolling(9, center=True, min_periods=1).mean()
         h_s = (df['y2'] - df['y1']).rolling(9, center=True, min_periods=1).mean()
+        lost = np.zeros(n, dtype=bool)
+        fn0 = 0
+        while fn0 < n:
+            if fn0 in chosen:
+                fn0 += 1
+                continue
+            fn1 = fn0
+            while fn1 < n and fn1 not in chosen:
+                fn1 += 1
+            open_ended = fn0 == 0 or fn1 == n
+            if fn1 - fn0 > max_interp_gap or (open_ended and fn1 - fn0 > 5):
+                lost[fn0:fn1] = True
+            fn0 = fn1
+
         out = []
         for fn in range(n):
             bbox = [float(cx_s[fn] - w_s[fn] / 2), float(cy_s[fn] - h_s[fn] / 2),
                     float(cx_s[fn] + w_s[fn] / 2), float(cy_s[fn] + h_s[fn] / 2)]
-            out.append({1: {"bbox": bbox, "detected": fn in chosen}})
+            out.append({1: {"bbox": bbox, "detected": fn in chosen,
+                            "lost": bool(lost[fn])}})
+        if lost.any():
+            print(f"  Ball: {int(lost.sum())} frame(s) in long gaps marked lost "
+                  f"(not invented)")
         return out
 
     def detect_ball_in_gaps(self, frames, candidates, ball_positions,
@@ -292,8 +348,8 @@ class Tracker:
             if not batch:
                 return
             detector = self.ball_model or self.model
-            results = detector.predict(batch, conf=conf, iou=0.5,
-                                       imgsz=640, verbose=False)
+            results = detector.predict(batch, conf=conf, iou=0.5, imgsz=640,
+                                       device=self.device, verbose=False)
             for det, (fn, x0, y0, key) in zip(results, metas):
                 names_inv = {v: k for k, v in det.names.items()}
                 ball_cls = names_inv['ball']
@@ -525,8 +581,8 @@ class Tracker:
                     tiles.append(frames[fn][y0:y0 + th, x0:x0 + tw].copy())
                     origins.append((x0, y0))
             detector = self.ball_model or self.model
-            results = detector.predict(tiles, conf=conf, iou=0.5,
-                                       imgsz=640, verbose=False)
+            results = detector.predict(tiles, conf=conf, iou=0.5, imgsz=640,
+                                       device=self.device, verbose=False)
             cands = []
             for det, (x0, y0) in zip(results, origins):
                 names_inv = {v: k for k, v in det.names.items()}
@@ -551,46 +607,39 @@ class Tracker:
             augmented[fn].extend(cache.get(fn, []))
         return augmented
 
+    @staticmethod
+    def _frames_by_id(object_tracks):
+        idx = {}
+        for fn, fd in enumerate(object_tracks):
+            for tid in fd:
+                idx.setdefault(tid, []).append(fn)
+        return idx
+
     def interpolate_player_positions(self, player_tracks, max_gap=10):
-        """Fill interior gaps of ≤max_gap consecutive missing frames per player track.
-        Filled entries are marked interpolated=True so callers can distinguish them."""
-        all_player_ids = set()
-        for frame_data in player_tracks:
-            all_player_ids.update(frame_data.keys())
-
-        for player_id in all_player_ids:
-            bboxes = []
-            for frame_data in player_tracks:
-                if player_id in frame_data:
-                    bboxes.append(frame_data[player_id]['bbox'])
-                else:
-                    bboxes.append([np.nan, np.nan, np.nan, np.nan])
-
-            df = pd.DataFrame(bboxes, columns=['x1', 'y1', 'x2', 'y2'])
-            # limit_area='inside' only fills gaps that are bounded on both sides by real detections
-            df = df.interpolate(limit=max_gap, limit_area='inside')
-
-            for frame_num, row in df.iterrows():
-                if player_id not in player_tracks[frame_num] and not np.isnan(row['x1']):
-                    player_tracks[frame_num][player_id] = {'bbox': row.tolist(), 'interpolated': True}
-
+        """Fill interior gaps of ≤max_gap consecutive missing frames per track.
+        Filled entries are marked interpolated=True. Works per track span, so
+        cost is O(total detections), not O(tracks × video length)."""
+        for pid, fns in self._frames_by_id(player_tracks).items():
+            for f0, f1 in zip(fns, fns[1:]):
+                gap = f1 - f0 - 1
+                if gap <= 0 or gap > max_gap:
+                    continue
+                b0 = np.array(player_tracks[f0][pid]['bbox'], dtype=float)
+                b1 = np.array(player_tracks[f1][pid]['bbox'], dtype=float)
+                for k in range(1, gap + 1):
+                    t = k / (gap + 1)
+                    player_tracks[f0 + k][pid] = {
+                        'bbox': ((1 - t) * b0 + t * b1).tolist(),
+                        'interpolated': True}
         return player_tracks
 
     def add_smoothed_bboxes(self, object_tracks, window=9):
         """Store a temporally smoothed copy of each bbox as 'bbox_draw'.
 
-        Drawing from raw per-frame detections makes the ellipse jitter with
-        detection noise. A centered rolling mean over each contiguous run of
-        a track removes the jitter without introducing lag. Analysis fields
-        ('bbox', 'position', speed) are untouched — only drawing uses these.
+        A centered rolling mean over each contiguous run of a track removes
+        detection jitter without lag. Analysis fields are untouched.
         """
-        all_ids = set()
-        for frame_data in object_tracks:
-            all_ids.update(frame_data.keys())
-
-        for tid in all_ids:
-            fns = [fn for fn, fd in enumerate(object_tracks) if tid in fd]
-            # Split into contiguous runs so smoothing never bridges a gap
+        for tid, fns in self._frames_by_id(object_tracks).items():
             runs, run = [], [fns[0]]
             for fn in fns[1:]:
                 if fn == run[-1] + 1:
@@ -599,88 +648,107 @@ class Tracker:
                     runs.append(run)
                     run = [fn]
             runs.append(run)
-
             for run in runs:
                 boxes = pd.DataFrame(
                     [object_tracks[fn][tid]['bbox'] for fn in run],
                     columns=['x1', 'y1', 'x2', 'y2'])
                 smooth = boxes.rolling(window, center=True, min_periods=1).mean()
+                vals = smooth.to_numpy()
                 for row_idx, fn in enumerate(run):
-                    object_tracks[fn][tid]['bbox_draw'] = smooth.iloc[row_idx].tolist()
-
+                    object_tracks[fn][tid]['bbox_draw'] = vals[row_idx].tolist()
         return object_tracks
 
+    def _botsort_config(self, fps):
+        """Ultralytics BoT-SORT config with appearance ReID enabled."""
+        path = os.path.join(TRACKER_DIR, 'botsort_reid.yaml')
+        return path
+
     def get_object_tracks(self, frames, read_from_stub=False, stub_path=None, fps=30):
-
         if read_from_stub and stub_path is not None and os.path.exists(stub_path):
-            with open(stub_path,'rb') as f:
-                tracks = pickle.load(f)
-            return tracks
+            with open(stub_path, 'rb') as f:
+                return pickle.load(f)
 
-        # Fresh tracker with persistence-tuned params every time we do real tracking
-        tracker = sv.ByteTrack(
-            track_activation_threshold=0.25,
-            lost_track_buffer=60,          # hold lost tracks for 60 frames (~2 s @ 30 fps)
-            minimum_matching_threshold=0.8,
-            frame_rate=fps,
-        )
-
-        detections = self.detect_frames(frames)
-
-        tracks={
-            "players":[],
-            "referees":[],
-            "ball":[]
-        }
-
-        for frame_num, detection in enumerate(detections):
-            cls_names = detection.names
-            cls_names_inv = {v:k for k,v in cls_names.items()}
-
-            # Covert to supervision Detection format
-            detection_supervision = sv.Detections.from_ultralytics(detection)
-
-            # Convert GoalKeeper to player object
-            for object_ind , class_id in enumerate(detection_supervision.class_id):
-                if cls_names[class_id] == "goalkeeper":
-                    detection_supervision.class_id[object_ind] = cls_names_inv["player"]
-
-            # Track Objects
-            detection_with_tracks = tracker.update_with_detections(detection_supervision)
-
-            tracks["players"].append({})
-            tracks["referees"].append({})
-            tracks["ball"].append({})
-
-            for frame_detection in detection_with_tracks:
-                bbox = frame_detection[0].tolist()
-                cls_id = frame_detection[3]
-                track_id = frame_detection[4]
-
-                if cls_id == cls_names_inv['player']:
-                    tracks["players"][frame_num][track_id] = {"bbox":bbox}
-                
-                if cls_id == cls_names_inv['referee']:
-                    tracks["referees"][frame_num][track_id] = {"bbox":bbox}
-            
-            # Keep only the single highest-confidence ball detection per frame, so a
-            # low-confidence false positive can't hijack the ball marker.
-            best_ball_conf = -1.0
-            for frame_detection in detection_supervision:
-                bbox = frame_detection[0].tolist()
-                conf = frame_detection[2]
-                cls_id = frame_detection[3]
-
-                if cls_id == cls_names_inv['ball'] and conf is not None and conf > best_ball_conf:
-                    best_ball_conf = conf
-                    tracks["ball"][frame_num][1] = {"bbox":bbox}
+        if self.tracker_type == 'botsort':
+            if getattr(self.model, 'is_rfdetr', False):
+                raise ValueError("--tracker botsort needs a YOLO (.pt) detector")
+            tracks = self._track_botsort(frames, fps)
+        else:
+            tracks = self._track_bytetrack(frames, fps)
 
         if stub_path is not None:
-            with open(stub_path,'wb') as f:
-                pickle.dump(tracks,f)
-
+            with open(stub_path, 'wb') as f:
+                pickle.dump(tracks, f)
         return tracks
-    
+
+    @staticmethod
+    def _class_ids(names):
+        inv = {v: k for k, v in names.items()}
+        return inv.get('player'), inv.get('goalkeeper'), inv.get('referee'), inv.get('ball')
+
+    def _track_bytetrack(self, frames, fps):
+        tracker = sv.ByteTrack(
+            track_activation_threshold=0.25,
+            lost_track_buffer=int(2 * fps),   # hold lost tracks ~2 s
+            minimum_matching_threshold=0.8,
+            frame_rate=int(round(fps)),
+        )
+        tracks = {"players": [], "referees": [], "ball": []}
+        batch_size = 20
+        for i in range(0, len(frames), batch_size):
+            batch = self.model.predict(frames[i:i + batch_size], conf=self.det_conf,
+                                       iou=0.5, imgsz=self.imgsz,
+                                       device=self.device, verbose=False)
+            for detection in batch:
+                player_c, gk_c, ref_c, ball_c = self._class_ids(detection.names)
+                det = to_supervision(detection)
+                if gk_c is not None:
+                    det.class_id[det.class_id == gk_c] = player_c
+                tracked = tracker.update_with_detections(det)
+                players, refs, ball = {}, {}, {}
+                for bbox, cls_id, tid in zip(tracked.xyxy, tracked.class_id,
+                                             tracked.tracker_id):
+                    if cls_id == player_c:
+                        players[int(tid)] = {"bbox": bbox.tolist()}
+                    elif cls_id == ref_c:
+                        refs[int(tid)] = {"bbox": bbox.tolist()}
+                # best single ball (the full candidate set is built separately)
+                if ball_c is not None:
+                    bmask = det.class_id == ball_c
+                    if bmask.any():
+                        j = int(np.argmax(np.where(bmask, det.confidence, -1)))
+                        ball[1] = {"bbox": det.xyxy[j].tolist()}
+                tracks["players"].append(players)
+                tracks["referees"].append(refs)
+                tracks["ball"].append(ball)
+        return tracks
+
+    def _track_botsort(self, frames, fps):
+        """BoT-SORT + ReID through Ultralytics' tracking API (persist=True
+        keeps tracker state across calls; one frame per call)."""
+        tracks = {"players": [], "referees": [], "ball": []}
+        cfg = self._botsort_config(fps)
+        for i in range(len(frames)):
+            r = self.model.track(frames[i], persist=True, tracker=cfg,
+                                 conf=self.det_conf, iou=0.5, imgsz=self.imgsz,
+                                 device=self.device, verbose=False)[0]
+            player_c, gk_c, ref_c, ball_c = self._class_ids(r.names)
+            players, refs = {}, {}
+            if r.boxes is not None and r.boxes.id is not None:
+                for bbox, cls_id, tid in zip(r.boxes.xyxy.tolist(),
+                                             r.boxes.cls.int().tolist(),
+                                             r.boxes.id.int().tolist()):
+                    if cls_id in (player_c, gk_c):
+                        players[tid] = {"bbox": bbox}
+                    elif cls_id == ref_c:
+                        refs[tid] = {"bbox": bbox}
+            tracks["players"].append(players)
+            tracks["referees"].append(refs)
+            tracks["ball"].append({})
+        # reset tracker state so a second video starts clean
+        if hasattr(self.model, 'predictor') and self.model.predictor is not None:
+            self.model.predictor.trackers = None
+        return tracks
+
     def draw_ellipse(self,frame,bbox,color,track_id=None):
         y2 = int(bbox[3])
         x_center, _ = get_center_of_bbox(bbox)
@@ -742,12 +810,6 @@ class Tracker:
 
         return frame
 
-    def draw_annotations(self, video_frames, tracks, team_ball_control, dim_interpolated=False):
-        # Kept for callers that want the whole list; the streaming draw+save
-        # pass in main.py uses draw_frame directly to avoid a 2nd full-video copy.
-        return [self.draw_frame(f, tracks, i, dim_interpolated)
-                for i, f in enumerate(video_frames)]
-
     def draw_frame(self, frame, tracks, frame_num, dim_interpolated=False):
         frame = frame.copy()
 
@@ -777,6 +839,8 @@ class Tracker:
 
         # Draw ball
         for track_id, ball in ball_dict.items():
+            if ball.get("lost"):
+                continue  # ball position unknown — don't draw a guess
             frame = self.draw_traingle(frame, ball["bbox"],(0,255,0))
 
         # Team ball control overlay intentionally not drawn; the

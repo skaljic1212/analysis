@@ -1,24 +1,24 @@
-Player ID,Team,Role,Minutes,Points,Points /10min,Rating (0-10),Pass Accuracy %,Challenge Win %,Short pass,Long pass,Through ball,Under pressure,Failed pass,Intercept,Challenge won,Challenge lost,Won in own third,Pressure,Close control,Link up,Dribble,Pace (sprints),Distance (m),Distance /min,Frames Tracked,What They Did
-19,2,attacker,0.5,1.0,20.0,7.62,,100.0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,70.0,140.0,750,1x Challenge won
-15,2,attacker,0.5,1.5,30.0,6.83,100.0,100.0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,52.5,105.0,750,1x Short pass; 1x Challenge won
-17,2,midfielder,0.5,2.5,50.0,6.5,100.0,100.0,2,0,0,1,0,0,1,0,0,0,0,0,0,0,50.3,100.6,750,2x Short pass; 1x Under pressure; 1x Challenge won
-6,1,defender,0.44,1.75,39.83,6.1,100.0,,1,0,0,0,0,0,0,0,0,0,0,0,1,1,46.8,106.5,659,1x Short pass; 1x Dribble; 1x Pace (sprint)
-16,2,defender,0.42,2.5,59.62,6.09,100.0,,2,0,0,1,0,0,0,0,0,0,0,1,0,0,42.9,102.3,629,2x Short pass; 1x Under pressure; 1x Link up
-2,1,midfielder,0.5,1.0,20.0,5.65,100.0,50.0,1,0,0,0,0,0,1,1,0,0,0,0,0,0,66.6,133.2,750,1x Short pass; 1x Challenge won | bad: 1x Challenge lost
-20,2,defender,0.5,2.0,40.0,5.58,100.0,,2,0,0,0,0,0,0,0,0,0,0,1,0,0,65.3,130.6,750,2x Short pass; 1x Link up
-18,2,defender,0.5,2.0,40.0,5.55,100.0,100.0,2,0,0,0,0,0,1,0,0,0,0,0,0,0,45.5,91.0,750,2x Short pass; 1x Challenge won
-10,1,midfielder,0.5,1.5,30.0,5.48,100.0,,1,0,0,0,0,0,0,0,0,0,0,0,1,0,59.5,119.0,750,1x Short pass; 1x Dribble
-1,1,GK,0.16,0.5,31.25,5.25,100.0,,1,0,0,0,0,0,0,0,0,0,0,0,0,0,9.6,60.0,240,1x Short pass
-13,2,GK,0.17,0.25,14.65,4.75,,,0,0,0,0,0,0,0,0,0,0,0,0,0,1,18.3,107.2,256,1x Pace (sprint)
-14,2,attacker,0.5,0.0,0.0,4.27,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,61.0,122.0,750,no recorded actions
-11,1,attacker,0.5,0.0,0.0,4.11,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,59.1,118.7,747,no recorded actions
-21,2,midfielder,0.5,1.0,20.0,3.92,100.0,,1,0,0,1,0,0,0,0,0,0,0,0,0,0,52.5,105.0,750,1x Short pass; 1x Under pressure
-4,1,defender,0.5,-0.25,-5.0,3.88,,0.0,0,0,0,0,0,0,0,1,0,0,0,0,0,1,80.7,161.4,750,1x Pace (sprint) | bad: 1x Challenge lost
-3,1,defender,0.5,-0.25,-5.0,3.31,,0.0,0,0,0,0,0,0,0,1,0,0,0,0,0,1,66.2,132.4,750,1x Pace (sprint) | bad: 1x Challenge lost
-9,1,midfielder,0.5,0.0,0.0,3.22,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,58.2,116.4,750,no recorded actions
-23,2,midfielder,0.49,0.0,0.0,3.13,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,55.9,115.0,729,no recorded actions
-7,1,attacker,0.5,0.0,0.0,3.12,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,49.0,98.0,750,no recorded actions
-8,1,defender,0.5,0.0,0.0,3.04,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,55.9,111.8,750,no recorded actions
-24,2,defender,0.09,0.0,0.0,2.02,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,5.3,59.8,133,no recorded actions
-22,2,midfielder,0.5,0.0,0.0,1.83,,0.0,0,0,0,0,0,0,0,1,0,0,1,0,0,0,53.0,106.0,750,1x Close control | bad: 1x Challenge lost
-5,1,attacker,0.5,-0.5,-10.0,1.67,,0.0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,50.8,101.6,750,no recorded actions | bad: 1x Challenge lost
+Player ID,Team,Role,Minutes,Points,Points /10min,Rating (0-10),Confidence,Rating (unshrunk),Pass Accuracy %,Challenge Win %,Short pass,Long pass,Through ball,Under pressure,Failed pass,Intercept,Challenge won,Challenge lost,Won in own third,Pressure,Close control,Link up,Dribble,Pace (sprints),Distance (m),Distance /min,Frames Tracked,What They Did
+18,2,defender,0.5,3.0,60.0,6.61,low,9.02,100.0,,0,1,1,0,0,0,0,0,0,0,0,0,0,2,92.7,185.4,750,1x Long pass; 1x Through ball; 2x Pace (sprint)
+10,1,midfielder,0.5,2.0,40.0,6.07,low,7.67,100.0,,1,0,0,0,0,0,0,0,0,0,0,0,1,2,93.4,186.8,750,1x Short pass; 1x Dribble; 2x Pace (sprint)
+20,2,defender,0.5,1.25,25.0,5.47,low,6.87,100.0,,0,1,0,0,0,0,0,0,0,0,0,0,0,1,99.4,198.8,750,1x Long pass; 1x Pace (sprint)
+5,1,attacker,0.5,0.5,10.0,5.38,low,6.5,,,0,0,0,0,0,0,0,0,0,0,0,0,0,2,97.6,195.2,750,2x Pace (sprint)
+6,1,defender,0.44,2.0,45.52,5.37,low,6.47,100.0,,0,1,0,0,0,0,0,0,0,0,0,0,1,0,62.3,141.8,659,1x Long pass; 1x Dribble
+19,2,attacker,0.5,1.25,25.0,5.36,low,6.44,,,0,0,0,0,0,1,0,0,0,0,0,0,0,1,77.8,155.6,750,1x Intercept; 1x Pace (sprint)
+17,2,midfielder,0.5,2.5,50.0,5.32,low,5.95,100.0,,1,1,0,0,0,1,0,0,0,0,0,0,0,0,76.9,153.8,750,1x Short pass; 1x Long pass; 1x Intercept
+2,1,midfielder,0.5,1.5,30.0,5.26,low,6.05,100.0,100.0,1,0,0,0,0,0,1,0,0,0,0,0,0,0,83.5,167.0,750,1x Short pass; 1x Challenge won
+1,1,GK,0.16,1.5,93.75,5.11,low,5.75,100.0,,0,0,1,0,0,0,0,0,0,0,0,0,0,0,20.0,125.0,240,1x Through ball
+4,1,defender,0.5,0.0,0.0,5.0,low,2.85,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,65.9,131.8,750,no recorded actions
+15,2,attacker,0.5,0.0,0.0,5.0,low,2.8,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,74.4,148.8,750,no recorded actions
+16,2,defender,0.42,0.0,0.0,5.0,low,3.44,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,69.5,165.7,629,no recorded actions
+7,1,attacker,0.5,0.0,0.0,5.0,low,3.13,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,79.4,158.8,750,no recorded actions
+21,2,midfielder,0.5,0.0,0.0,5.0,low,2.48,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,69.8,139.6,750,no recorded actions
+8,1,defender,0.5,0.0,0.0,5.0,low,2.91,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,67.6,135.2,750,no recorded actions
+9,1,midfielder,0.5,0.0,0.0,5.0,low,2.33,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,68.0,136.0,750,no recorded actions
+24,2,defender,0.09,0.0,0.0,5.0,low,2.02,,,0,0,0,0,0,0,0,0,0,0,0,0,0,0,7.5,84.6,133,no recorded actions
+13,2,GK,0.17,1.0,58.59,4.89,low,4.25,100.0,,0,1,0,0,0,0,0,0,0,0,0,0,0,0,27.7,162.3,256,1x Long pass
+23,2,midfielder,0.49,0.25,5.14,4.85,low,3.95,,,0,0,0,0,0,0,0,0,0,0,0,0,0,1,76.0,156.4,729,1x Pace (sprint)
+14,2,attacker,0.5,0.25,5.0,4.77,low,3.42,,,0,0,0,0,0,0,0,0,0,0,0,0,0,1,67.3,134.6,750,1x Pace (sprint)
+11,1,attacker,0.5,-0.25,-5.02,4.61,low,3.45,0.0,,0,0,0,0,1,0,0,0,0,0,0,0,0,1,85.1,170.9,747,1x Pace (sprint) | bad: 1x Failed pass
+22,2,midfielder,0.5,-0.5,-10.0,4.47,low,1.26,,0.0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,71.3,142.6,750,no recorded actions | bad: 1x Challenge lost
+3,1,defender,0.5,-0.25,-5.0,4.32,low,2.3,0.0,,0,0,0,0,1,0,0,0,0,0,0,0,0,1,72.2,144.4,750,1x Pace (sprint) | bad: 1x Failed pass

@@ -57,65 +57,64 @@ class PitchMap:
 
     # ---- projection -------------------------------------------------------
 
-    def _raw_project(self, pts):
-        """Pixel points -> homography plane (extrapolated beyond calibration)."""
-        arr = np.array(pts, dtype=np.float32).reshape(-1, 1, 2)
-        return cv2.perspectiveTransform(arr, self.matrix).reshape(-1, 2)
-
-    def calibrate(self, player_tracks, view_transformer, gk_left=None,
+    def calibrate(self, player_tracks, absolute=False, gk_left=None,
                   gk_right=None):
-        """Anchor the projection using the goalkeepers' mean positions.
+        """Map the tracks' pitch positions (info['position_transformed'],
+        meters from the geometry layer) onto the drawn pitch.
 
-        The homography covers only the central strip, so positions outside
-        it are projective extrapolations on an unknown scale. Keepers stand
-        at their goals — mapping their mean projected x to 7 m and 98 m
-        pins the whole length axis. Width is scaled from observed extent.
+        absolute=True: positions are already true pitch coordinates
+        (keypoint calibration) — identity mapping.
+        Otherwise positions are metric but with an unknown origin, so the
+        length axis is anchored on the goalkeepers' mean positions (keepers
+        stand ~7 m in front of their goal line) and the width axis on the
+        observed extent.
         """
-        self.matrix = view_transformer.persepctive_trasnformer
-
-        feet = {}
-        for fn, pt in enumerate(player_tracks):
+        self.x_a, self.x_b, self.y_a, self.y_b = 1.0, 0.0, 1.0, 0.0
+        if absolute:
+            return
+        pos = {}
+        for pt in player_tracks:
             for pid, info in pt.items():
-                b = info['bbox']
-                feet.setdefault(pid, []).append(((b[0] + b[2]) / 2, b[3]))
-
-        proj_mean = {pid: self._raw_project(p).mean(axis=0)
-                     for pid, p in feet.items()}
-
-        all_pts = np.concatenate([self._raw_project(p) for p in feet.values()])
-        # length axis: anchor on keepers when available, else percentiles
-        if gk_left in proj_mean and gk_right in proj_mean:
-            lx, rx = proj_mean[gk_left][0], proj_mean[gk_right][0]
+                p = info.get('position_transformed')
+                if p is not None:
+                    pos.setdefault(pid, []).append(p)
+        if not pos:
+            return
+        mean = {pid: np.mean(v, axis=0) for pid, v in pos.items()}
+        all_pts = np.concatenate([np.asarray(v) for v in pos.values()])
+        if gk_left in mean and gk_right in mean:
+            lx, rx = mean[gk_left][0], mean[gk_right][0]
         else:
             lx, rx = np.percentile(all_pts[:, 0], [1, 99])
         self.x_a = (GK_X_RIGHT - GK_X_LEFT) / max(1e-6, rx - lx)
         self.x_b = GK_X_LEFT - self.x_a * lx
-        # width axis: calibrated strip is trustworthy -> only clamp later
         y_lo, y_hi = np.percentile(all_pts[:, 1], [2, 98])
         self.y_a = 62.0 / max(1e-6, y_hi - y_lo)
         self.y_b = 3.0 - self.y_a * y_lo
 
-    def project(self, points_px):
-        """Frame pixel coords -> pitch meters (clamped to the field)."""
-        raw = self._raw_project(points_px)
+    def project(self, points_m):
+        """Pitch positions (meters) -> drawn pitch meters (clamped)."""
+        raw = np.asarray(points_m, dtype=float).reshape(-1, 2)
         mx = np.clip(self.x_a * raw[:, 0] + self.x_b, 0.5, PITCH_LEN - 0.5)
         my = np.clip(self.y_a * raw[:, 1] + self.y_b, 0.5, PITCH_WID - 0.5)
         return list(zip(mx, my))
 
     # ---- rendering ---------------------------------------------------------
 
-    def render_frame_map(self, player_track, ball_bbox=None):
-        """One radar image for one frame."""
+    def render_frame_map(self, player_track, ball_pos=None):
+        """One radar image for one frame (positions in pitch meters)."""
         img = self.pitch.copy()
         pts, metas = [], []
         for pid, info in player_track.items():
-            b = info.get('bbox_draw', info['bbox'])
-            pts.append(((b[0] + b[2]) / 2, b[3]))
+            p = info.get('position_transformed')
+            if p is None:
+                continue
+            pts.append(p)
             metas.append((pid, info.get('team', 1),
                           info.get('team_color', (255, 255, 255))))
-        if ball_bbox is not None:
-            pts.append((((ball_bbox[0] + ball_bbox[2]) / 2,
-                         (ball_bbox[1] + ball_bbox[3]) / 2)))
+        ball_bbox = ball_pos
+        if ball_pos is not None:
+            pts.append(ball_pos)
         if not pts:
             return img
         coords = self.project(pts)
@@ -142,8 +141,8 @@ class PitchMap:
         """Stamp the radar onto the bottom-center of every frame."""
         mh, mw = int(self.h * scale * 1.7), int(self.w * scale * 1.7)
         for fn, frame in enumerate(frames):
-            ball = tracks['ball'][fn].get(1, {}).get('bbox') \
-                if fn < len(tracks['ball']) else None
+            b = tracks['ball'][fn].get(1, {}) if fn < len(tracks['ball']) else {}
+            ball = None if b.get('lost') else b.get('position_transformed')
             radar = self.render_frame_map(tracks['players'][fn], ball)
             radar = cv2.resize(radar, (mw, mh), interpolation=cv2.INTER_AREA)
             H, W = frame.shape[:2]
@@ -159,8 +158,10 @@ class PitchMap:
         feet, team_info = {}, {}
         for pt in player_tracks:
             for pid, info in pt.items():
-                b = info['bbox']
-                feet.setdefault(pid, []).append(((b[0] + b[2]) / 2, b[3]))
+                p = info.get('position_transformed')
+                if p is None:
+                    continue
+                feet.setdefault(pid, []).append(p)
                 team_info[pid] = (info.get('team', 1),
                                   info.get('team_color', (255, 255, 255)))
         for pid, pts in feet.items():

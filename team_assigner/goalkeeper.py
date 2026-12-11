@@ -11,25 +11,41 @@ defender), so the majority team of that deepest player marks the goal's owner.
 
 The two keepers are jointly forced onto opposite teams, picking the
 assignment with the highest combined vote confidence.
+
+All positions are PITCH positions (meters along the pitch length, from
+info['position_transformed']), not screen x: with a panning camera a
+player's average screen x says nothing about where he stands. Falls back
+to screen x only when no pitch position is available.
 """
 
 import numpy as np
 
 
+def _pitch_x(info):
+    p = info.get("position_transformed")
+    if p is not None:
+        return float(p[0])
+    b = info["bbox"]
+    return (b[0] + b[2]) / 2
+
+
 def detect_goalkeepers(player_tracks, roster, min_presence=0.2,
-                       min_separation=350):
+                       min_separation=None):
     """Return {'left': pid|None, 'right': pid|None}.
 
-    A goalkeeper candidate is a long-lived non-referee track whose mean x
-    position is the most extreme on its side AND clearly separated from the
-    median of the field pack.
+    A goalkeeper candidate is a long-lived non-referee track whose mean
+    pitch x is the most extreme on its side AND clearly separated (default
+    15 m; 350 px on screen-x fallback) from the median of the field pack.
     """
     n_frames = len(player_tracks)
     xs_by_pid = {}
+    metric = False
     for pt in player_tracks:
         for pid, info in pt.items():
-            b = info["bbox"]
-            xs_by_pid.setdefault(pid, []).append((b[0] + b[2]) / 2)
+            metric = metric or info.get("position_transformed") is not None
+            xs_by_pid.setdefault(pid, []).append(_pitch_x(info))
+    if min_separation is None:
+        min_separation = 15.0 if metric else 350.0
 
     means = {pid: float(np.mean(xs)) for pid, xs in xs_by_pid.items()
              if len(xs) >= min_presence * n_frames
@@ -64,8 +80,7 @@ def _goal_owner_votes(player_tracks, roster, exclude_pids, sample_every=5):
             team = roster.get_team(pid, fn)
             if team not in (1, 2):
                 continue
-            b = info["bbox"]
-            field.append(((b[0] + b[2]) / 2, team))
+            field.append((_pitch_x(info), team))
         if not field:
             continue
         votes["right"].append(max(field)[1])
